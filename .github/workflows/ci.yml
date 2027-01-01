@@ -18,3 +18,39 @@ jobs:
         run: bash tests/run_regression.sh
       - name: Regression suite (pyvorc)
         run: PYVOR=$PWD/pyvor-cpp-src/pyvorc bash tests/run_regression.sh
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ogMRJ/pyvor-cpp
+          path: pyvor-cpp-src
+      - name: Build pyvorc
+        working-directory: pyvor-cpp-src
+        run: clang++ -std=c++17 -O2 -o pyvorc main.cc
+      - name: Regression suite (Python bootstrap compiler)
+        run: bash tests/run_regression.sh
+      - name: Regression suite (pyvorc)
+        run: PYVOR=$PWD/pyvor-cpp-src/pyvorc bash tests/run_regression.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ogMRJ/pyvor-cpp
+          path: pyvor-cpp-src
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-python
+      - name: Build pyvorc
+        working-directory: pyvor-cpp-src
+        shell: msys2 {0}
+        run: g++ -std=c++17 -O2 -o pyvorc.exe main.cc
+      - name: Regression suite (pyvorc)
+        shell: msys2 {0}
+        run: |
+          export PYVOR=$PWD/pyvor-cpp-src/pyvorc.exe
+          bash tests/run_regression.sh

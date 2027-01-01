@@ -295,10 +295,10 @@ and  or  not  import  class  needs
 
 - Functions cannot see top-level variables; pass values as parameters.
 - Strings are reference-counted and freed; lists/dicts are freed at scope exit and on reassignment, but discarded container temporaries may leak in long-running loops.
-- No class inheritance or async yet (threads exist via the `thread` module). No debugger yet. `pyvor lsp` provides diagnostics only (no hover/completion).
+- No async or debugger yet (threads exist via the `thread` module; single class inheritance exists with no upcasting to base-typed variables yet). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
 - WebAssembly output needs `emcc`, or `clang` + `wasi-libc` (+ wasm32 compiler-rt builtins); verified with clang 21 + wasi-libc on Linux, run via a WASI runtime (Node's `--experimental-wasi-unstable-preview1` works). The LLVM backend needs `clang`. Test-mode `setjmp` recovery is native-only (assert failures abort under WASI).
 - Dict iteration order is hash order — sort keys first if output must be deterministic.
-- Roadmap: full container-temporary freeing in loops, direct (non-C) LLVM emission and self-hosting, `Result` types, async, richer LSP/debugger, SIMD intrinsics.
+- Roadmap: full container-temporary freeing in loops, direct (non-C) LLVM emission and self-hosting, async, richer LSP/debugger, SIMD intrinsics.
 
 ---
 

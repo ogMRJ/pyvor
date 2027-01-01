@@ -32,6 +32,7 @@ the language surface is frozen, verified by stage1/stage2 rebuilds.
 - `int` — signed 64-bit, unboxed. `float` — IEEE-754 double. `bool`.
   `str` — immutable (pointer, length) byte string; literals are views.
 - `list[T]` — homogeneous contiguous array. `dict[K, V]` — hash map.
+- `Result[T, E]` — Ok/Err value (see §8).
 - Class types declared with `class Name:` (fields with optional defaults,
   methods with `self`; no inheritance in 0.1.x).
 - `builder` — mutable string builder from `text.builder()` (see §7).
@@ -128,6 +129,16 @@ Building a 20,000-character string this way peaks at ~2 MB RSS, versus
   name may annotate parameters/variables/returns; values carry a class
   tag and method calls dispatch to the implementing class. Assigning a
   class that does not implement the trait is a compile error.
+- **Result types:** `Result[T, E]` annotations; construct with `Ok(v)` /
+  `Err(e)`; test with `.is_ok()` / `.is_err()`, extract with `.ok()` /
+  `.err()` / `.unwrap_or(default)`; the `?` operator (`expr?`) returns the
+  Err from the enclosing Result-returning function early. `==`/`!=` compare
+  tag and payload. `bool(result)` is `is_ok()`.
+- **Inheritance:** `class Sub(Base):` — single inheritance with flattened
+  fields (base fields first, constructor takes all fields positionally,
+  defaults must trail across the whole chain), inherited methods callable
+  on subclass values (self is cast to the defining base class), and
+  same-signature method overrides. No upcasting to base-typed variables yet.
 - **FFI:** `extern fn name(params) -> ret` (optionally `= "csymbol"`)
   declares a C function linked from libm/libc. Parameter/return types
   are restricted to `int`/`float`/`bool`/`void` in 0.1.x, and the C
@@ -165,13 +176,15 @@ entry, bare expressions auto-print, a blank line ends a block.
 
 ## 12. Limitations (0.1.x)
 
-No `Result`-typed errors (`try/except` is catch-all with optional error
-kind filters: `Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`,
-`Runtime`), no async, no class inheritance, no generic trait methods.
+No async and no generic trait methods. Typed errors use `Result[T, E]`
+(§8); `try/except` remains catch-all with optional error kind filters
+(`Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`, `Runtime`).
 Threads exist via the `thread` module (`spawn` by function name with 0/1
 arguments, `join`, `done`; class-object arguments are shared, scalar/list
-arguments are copied). The LSP (`pyvor lsp`) provides diagnostics only
-(no hover/completion); there is no debugger. `fmt` is line-based. Builds
+arguments are copied). The LSP (`pyvor lsp`) provides diagnostics, hover, and completion
+(name-based: builtin/user definitions, module members after `.`, generic
+methods otherwise; no scope resolution or signature help); there is no
+debugger. `fmt` is line-based. Builds
 cache the compiled binary by generated-C hash, but the frontend
 recompiles every run. Strings are reference-counted and freed (including
 temporaries at assignment, return, print, and loop-variable rebinding);

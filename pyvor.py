@@ -56,7 +56,7 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NUM_RE = re.compile(r"\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?")
 _OPS = [
     "//=", "==", "!=", "<=", ">=", "//", "+=", "-=", "*=", "/=", "%=", "->",
-    "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", ",", ":", ".", "{", "}",
+    "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", ",", ":", ".", "{", "}", "?",
 ]
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
 
@@ -248,6 +248,13 @@ class Parser:
             vt = self.parse_type()
             self.expect("]")
             return ("dict", kt, vt)
+        if name == "Result":
+            self.expect("[")
+            okt = self.parse_type()
+            self.expect(",")
+            errt = self.parse_type()
+            self.expect("]")
+            return ("result", okt, errt)
         if name in ("int", "float", "bool", "str", "void") and not self.at("."):
             return (name,)
         parts = [name]
@@ -606,6 +613,13 @@ class Parser:
                 if not self.accept(","):
                     break
             self.expect(">")
+        base = None
+        if self.accept("("):
+            parts = [self.expect_name("a base class name").val]
+            while self.accept("."):
+                parts.append(self.expect_name("a base class name after '.'").val)
+            self.expect(")")
+            base = parts
         self.expect(":")
         if not self.accept("\n"):
             raise PvError("class body must be an indented block", self.peek().line)
@@ -625,7 +639,7 @@ class Parser:
                 body.append(item)
         if self.peek().type == "DEDENT":
             self.advance()
-        return nd("classdef", t.line, name=name.val, nameline=name.line, body=body, tparams=tparams)
+        return nd("classdef", t.line, name=name.val, nameline=name.line, body=body, tparams=tparams, base=base)
 
     def parse_simple_stmt(self):
         t = self.peek()
@@ -780,6 +794,9 @@ class Parser:
                     e = nd("method", t.line, obj=e, name=meth.val, args=args)
                 else:
                     e = nd("attr", t.line, obj=e, name=meth.val)
+            elif self.at("?"):
+                qt = self.advance()
+                e = nd("tryop", qt.line, e=e)
             else:
                 break
         return e
@@ -937,6 +954,8 @@ def show_ty(t):
         return f"list[{show_ty(d.elem)}]"
     if d.kind == "dict":
         return f"dict[{show_ty(d.elem)}, {show_ty(d.val)}]"
+    if d.kind == "result":
+        return f"Result[{show_ty(d.elem)}, {show_ty(d.val)}]"
     if d.kind == "class":
         return d.cls.split(".")[-1].split("$")[0] if d.cls else "class"
     if d.kind == "enum":
@@ -954,6 +973,8 @@ def resolve_ty(t, fallback="int"):
         return T("list", resolve_ty(d.elem, fallback))
     if d.kind == "dict":
         return T("dict", resolve_ty(d.elem, fallback), resolve_ty(d.val, fallback))
+    if d.kind == "result":
+        return T("result", resolve_ty(d.elem, fallback), resolve_ty(d.val, fallback))
     if d.kind == "class":
         return T("class", cls=d.cls)
     if d.kind == "enum":
@@ -1050,6 +1071,9 @@ class Checker:
         elif a.kind == "dict":
             self.unify(a.elem, b.elem, line, ctx)
             self.unify(a.val, b.val, line, ctx)
+        elif a.kind == "result":
+            self.unify(a.elem, b.elem, line, ctx)
+            self.unify(a.val, b.val, line, ctx)
         elif a.kind == "class" and a.cls != b.cls:
             raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
         elif a.kind == "enum" and a.cls != b.cls:
@@ -1129,6 +1153,8 @@ class Checker:
             return T("list", self._ann_ty(ann[1], line))
         if ann[0] == "dict":
             return T("dict", self._ann_ty(ann[1], line), self._ann_ty(ann[2], line))
+        if ann[0] == "result":
+            return T("result", self._ann_ty(ann[1], line), self._ann_ty(ann[2], line))
         if ann[0] == "class":
             name = ann[1]
             if name in self.cur_subst:
@@ -1227,7 +1253,8 @@ class Checker:
                         self.class_templates[qual] = {"node": s, "prefix": prefix,
                                                        "tparams": list(s["tparams"]), "fields": []}
                     else:
-                        self.classes[qual] = {"node": s, "prefix": prefix, "fields": [], "methods": {}}
+                        self.classes[qual] = {"node": s, "prefix": prefix, "fields": [], "methods": {},
+                                              "base": None, "own_fields": [], "fields_ready": False}
                 elif s["k"] == "enumdef":
                     qual = self._qual(prefix, s["name"])
                     s["qualname"] = qual
@@ -1304,6 +1331,23 @@ class Checker:
                         ptys = [self._ann_ty(a, pl) if a else T("var") for (_n, a, pl) in msig["params"][1:]]
                         rt = self._ann_ty(msig["retann"], msig["line"]) if msig["retann"] else T("var")
                         tinfo["methods"][msig["name"]] = {"param_tys": ptys, "ret_ty": rt}
+        # Resolve inheritance: effective (flattened) fields per class, then
+        # validate method overrides against base signatures.
+        for qual in list(self.classes.keys()):
+            self._effective_fields(qual, set())
+        for qual, cinfo in self.classes.items():
+            if not cinfo.get("base"):
+                continue
+            for mname, minfo in cinfo["methods"].items():
+                found = self._lookup_method(cinfo["base"], mname)
+                if not found:
+                    continue
+                _owner, binfo = found
+                if len(binfo["param_tys"]) != len(minfo["param_tys"]):
+                    raise PvError(f"override of '{mname}' must take the same number of arguments as the base method", minfo["node"]["line"])
+                for bp, mp in zip(binfo["param_tys"], minfo["param_tys"]):
+                    self.unify(bp, mp, minfo["node"]["line"], f"override of '{mname}' parameter type mismatch")
+                self.unify(binfo["ret_ty"], minfo["ret_ty"], minfo["node"]["line"], f"override of '{mname}' return type mismatch")
         # Register impl blocks: add their methods to the target class.
         for f in files:
             self.cur_prefix = f["prefix"]
@@ -1394,9 +1438,58 @@ class Checker:
                 mnode["locals_conc"] = {k: resolve_ty(v, "int") for k, v in mnode["env"].items()}
         self.global_conc = {k: resolve_ty(v, "int") for k, v in self.global_env.items()}
 
+    def _effective_fields(self, qual, seen):
+        cinfo = self.classes[qual]
+        if cinfo.get("fields_ready"):
+            return cinfo["fields"]
+        if qual in seen:
+            raise PvError(f"cyclic class inheritance involving '{qual.split('.')[-1]}'", cinfo["node"]["line"])
+        seen = seen | {qual}
+        fields = []
+        bq = cinfo.get("base")
+        if bq:
+            if bq not in self.classes:
+                raise PvError(f"unknown base class '{bq.split('.')[-1]}'", cinfo["node"]["line"])
+            fields = list(self._effective_fields(bq, seen))
+        inherited = {n for n, _t, _d in fields}
+        seen_default = any(d is not None for _n, _t, d in fields)
+        for n, t, d in cinfo.get("own_fields", []):
+            if n in inherited:
+                raise PvError(f"field '{n}' is already defined in a base class of '{qual.split('.')[-1]}'", cinfo["node"]["line"])
+            if d is None and seen_default:
+                raise PvError("fields with defaults must come last in a class (including inherited fields)", cinfo["node"]["line"])
+            if d is not None:
+                seen_default = True
+            fields.append((n, t, d))
+            inherited.add(n)
+        cinfo["fields"] = fields
+        cinfo["fields_ready"] = True
+        return fields
+
+    def _lookup_method(self, qual, name):
+        seen = set()
+        while qual and qual not in seen:
+            seen.add(qual)
+            cinfo = self.classes.get(qual)
+            if cinfo is None:
+                return None
+            if name in cinfo["methods"]:
+                return (qual, cinfo["methods"][name])
+            qual = cinfo.get("base")
+        return None
+
     def _register_class_fields(self, node):
         qual = node["qualname"]
         cinfo = self.classes[qual]
+        if node.get("base"):
+            if node.get("tparams"):
+                raise PvError("generic classes cannot inherit yet", node["line"])
+            bq = self._resolve_named(".".join(node["base"]), self.classes)
+            if bq is None:
+                raise PvError(f"unknown base class '{'.'.join(node['base'])}'", node["line"])
+            if bq == qual:
+                raise PvError("a class cannot inherit from itself", node["line"])
+            cinfo["base"] = bq
         fields = []
         methods = {}
         seen_default = False
@@ -1423,7 +1516,7 @@ class Checker:
                 item["cname"] = "pv_mth_" + san_name(qual) + "_" + mname
                 self._validate_needs(item)
                 methods[mname] = {"node": item, "param_tys": ptys, "ret_ty": rt}
-        cinfo["fields"] = fields
+        cinfo["own_fields"] = fields
         cinfo["methods"] = methods
 
     def _check_function(self, node):
@@ -1901,7 +1994,7 @@ class Checker:
         if op in ("==", "!=", "<", "<=", ">", ">="):
             if dl.kind == "void" or dr.kind == "void":
                 raise PvError("cannot compare a value with no result", line)
-            if dl.kind in ("list", "dict", "class", "enum") or dr.kind in ("list", "dict", "class", "enum"):
+            if dl.kind in ("list", "dict", "class", "enum", "result") or dr.kind in ("list", "dict", "class", "enum", "result"):
                 if op not in ("==", "!="):
                     raise PvError(f"{show_ty(lt)} values only support == and != comparisons", line)
                 self.unify(lt, rt, line, "comparison of different types")
@@ -1981,6 +2074,18 @@ class Checker:
                 if deref(et).kind in ("str", "list", "bool"):
                     raise PvError("unary '-' requires a numeric operand", e["line"])
                 result = et
+        elif k == "tryop":
+            et = deref(self.check_expr(e["e"]))
+            if et.kind != "result":
+                raise PvError("'?' requires a Result value", e["line"])
+            if self.cur_ret_ty is None:
+                raise PvError("'?' may only be used inside a function returning Result[...]", e["line"])
+            rt = deref(self.cur_ret_ty)
+            if rt.kind != "result":
+                raise PvError("'?' requires the enclosing function to return Result[...]", e["line"])
+            self.unify(rt.elem, et.elem, e["line"], "'?' Ok type does not match the function Result type")
+            self.unify(rt.val, et.val, e["line"], "'?' Err type does not match the function Result type")
+            result = et.elem
         elif k == "binop":
             lt = self.check_expr(e["l"])
             rt = self.check_expr(e["r"])
@@ -2102,11 +2207,26 @@ class Checker:
             for a, pt in zip(e["args"], minfo["param_tys"]):
                 self.unify(copy_ty(pt), self.check_expr(a), a["line"], f"argument type mismatch in method '{name}'")
             return copy_ty(minfo["ret_ty"])
+        if ot.kind == "result":
+            if name in ("is_ok", "is_err"):
+                arity(0)
+                return T("bool")
+            if name == "ok":
+                arity(0)
+                return ot.elem
+            if name == "err":
+                arity(0)
+                return ot.val
+            if name == "unwrap_or":
+                arity(1)
+                self.unify(ot.elem, self.check_expr(e["args"][0]), line, "unwrap_or default type mismatch")
+                return ot.elem
+            raise PvError(f"unknown Result method '{name}' (supported: is_ok, is_err, ok, err, unwrap_or)", line)
         if ot.kind == "class":
-            methods = self.classes[ot.cls]["methods"]
-            if name not in methods:
+            found = self._lookup_method(ot.cls, name)
+            if found is None:
                 raise PvError(f"class '{show_ty(ot)}' has no method '{name}'", line)
-            minfo = methods[name]
+            _owner, minfo = found
             if len(e["args"]) != len(minfo["param_tys"]):
                 raise PvError(f"method '{name}' takes {len(minfo['param_tys'])} argument(s), got {len(e['args'])}", line)
             for a, pt in zip(e["args"], minfo["param_tys"]):
@@ -2508,6 +2628,15 @@ class Checker:
             if at.kind in ("int", "var"):
                 return T("int")
             raise PvError(f"abs() argument must be int or float, got {show_ty(at)}", line)
+        if name in ("Ok", "Err"):
+            if len(e["args"]) != 1:
+                raise PvError(f"{name}() takes exactly 1 argument", line)
+            at = self.check_expr(e["args"][0])
+            if deref(at).kind in ("void", "range"):
+                raise PvError(f"{name}() argument has no value", line)
+            if name == "Ok":
+                return T("result", at, T("var"))
+            return T("result", T("var"), at)
         if name == "print":
             self._require_cap("io", line, "print()")
             for a in e["args"]:
@@ -2566,6 +2695,8 @@ def type_key(t):
         return ("list", type_key(t.elem))
     if t.kind == "dict":
         return ("dict", type_key(t.elem), type_key(t.val))
+    if t.kind == "result":
+        return ("result", type_key(t.elem), type_key(t.val))
     if t.kind == "class":
         return ("class", t.cls)
     return (t.kind,)
@@ -2575,6 +2706,8 @@ def type_depth(t):
     if t.kind == "list":
         return 1 + type_depth(t.elem)
     if t.kind == "dict":
+        return 1 + max(type_depth(t.elem), type_depth(t.val))
+    if t.kind == "result":
         return 1 + max(type_depth(t.elem), type_depth(t.val))
     return 0
 
@@ -2592,6 +2725,8 @@ def suffix(t):
         return "vec_" + suffix(t.elem)
     if t.kind == "dict":
         return f"map_{suffix(t.elem)}_{suffix(t.val)}"
+    if t.kind == "result":
+        return f"result_{suffix(t.elem)}_{suffix(t.val)}"
     if t.kind == "class":
         return "cls_" + san_name(t.cls or "anon")
     if t.kind == "enum":
@@ -2617,6 +2752,14 @@ def map_prefix(t):
     return f"pv_map_{suffix(t.elem)}_{suffix(t.val)}_"
 
 
+def result_type_name(t):
+    return f"PvResult_{suffix(t.elem)}_{suffix(t.val)}"
+
+
+def result_prefix(t):
+    return f"pv_result_{suffix(t.elem)}_{suffix(t.val)}_"
+
+
 def c_type(t):
     if t.kind == "int":
         return "int64_t"
@@ -2630,6 +2773,8 @@ def c_type(t):
         return "PvVec_" + suffix(t.elem)
     if t.kind == "dict":
         return map_type_name(t)
+    if t.kind == "result":
+        return result_type_name(t)
     if t.kind == "class":
         return cls_struct(t.cls or "anon") + "*"
     if t.kind == "enum":
@@ -2694,6 +2839,8 @@ def zero_expr(t):
         return f"(({c_type(t)}){{0}})"
     if t.kind == "trait":
         return f"(({c_type(t)}){{0,0}})"
+    if t.kind == "result":
+        return f"(({c_type(t)}){{0}})"
     if t.kind == "class":
         return "NULL"
     return "0"
@@ -3370,6 +3517,7 @@ class Gen:
         self.funcdefs = [s for s in stmts if s["k"] == "funcdef"]
         self.vec_types = {}   # type_key -> concrete list Ty
         self.map_types = {}   # type_key -> concrete dict Ty
+        self.result_types = {}   # type_key -> concrete result Ty
         self.counter = 0
         self.cur_prefix = ""
         self.cur_aliases = {}
@@ -3400,6 +3548,10 @@ class Gen:
             # "unknown type name 'PvVec_<K>'".
             self._add_type(T("list", t.elem))
             self._add_type(T("list", t.val))
+        elif t.kind == "result":
+            self.result_types[type_key(t)] = t
+            self._add_type(t.elem)
+            self._add_type(t.val)
 
     def collect(self):
         # list[str] backs the split/join string helpers, so always generate it.
@@ -3491,6 +3643,8 @@ class Gen:
         maps = sorted(self.map_types.values(), key=type_depth)
         for mt in maps:
             lines.append(f"typedef struct {{ {c_type(mt.elem)}* keys; {c_type(mt.val)}* vals; unsigned char* used; int64_t cap; int64_t n; }} {map_type_name(mt)};")
+        for rt in sorted(self.result_types.values(), key=type_depth):
+            lines.append(f"typedef struct {{ int64_t tag; union {{ {c_type(rt.elem)} ok; {c_type(rt.val)} err; }} u; }} {result_type_name(rt)};")
         for qual in sorted(self.checker.classes.keys()):
             lines.append(f"typedef struct {cls_struct(qual)} {cls_struct(qual)};")
         for qual in sorted(self.checker.classes.keys()):
@@ -3571,6 +3725,17 @@ class Gen:
             lines.append(f"static inline int {mpre}eq({mtname}, {mtname});")
             lines.append(f"static void pv_print_{suffix(mt)}({mtname});")
             lines.append(f"static PvStr pv_tostr_{suffix(mt)}({mtname});")
+        for rt in sorted(self.result_types.values(), key=type_depth):
+            rpre = result_prefix(rt)
+            rtname = result_type_name(rt)
+            lines.append(f"static inline {rtname} {rpre}ok({c_type(rt.elem)});")
+            lines.append(f"static inline {rtname} {rpre}err({c_type(rt.val)});")
+            lines.append(f"static inline int {rpre}is_ok({rtname});")
+            lines.append(f"static inline {c_type(rt.elem)} {rpre}unwrap_ok({rtname});")
+            lines.append(f"static inline {c_type(rt.val)} {rpre}unwrap_err({rtname});")
+            lines.append(f"static inline int {rpre}eq({rtname}, {rtname});")
+            lines.append(f"static void pv_print_{suffix(rt)}({rtname});")
+            lines.append(f"static PvStr pv_tostr_{suffix(rt)}({rtname});")
         for qual in sorted(self.checker.classes.keys()):
             cinfo = self.checker.classes[qual]
             lines.append(f"static void pv_print_{suffix(T('class', cls=qual))}({cls_struct(qual)}*);")
@@ -3780,6 +3945,8 @@ class Gen:
             return f"{vec_prefix(et.elem)}eq({a}, {b})"
         if et.kind == "dict":
             return f"{map_prefix(et)}eq({a}, {b})"
+        if et.kind == "result":
+            return f"{result_prefix(et)}eq({a}, {b})"
         return f"({a} == {b})"
 
     def _map_hash_expr(self, kt, keyexpr):
@@ -4050,6 +4217,37 @@ class Gen:
             out.append("\n".join(lines))
         return "\n".join(out) + "\n"
 
+    def result_helper_defs(self):
+        out = []
+        for rt in sorted(self.result_types.values(), key=type_depth):
+            pre = result_prefix(rt)
+            rtname = result_type_name(rt)
+            et = rt.elem
+            vt = rt.val
+            out.append(f"static inline {rtname} {pre}ok({c_type(et)} v) {{ {rtname} r; r.tag = 1; r.u.ok = v; return r; }}")
+            out.append(f"static inline {rtname} {pre}err({c_type(vt)} v) {{ {rtname} r; r.tag = 0; r.u.err = v; return r; }}")
+            out.append(f"static inline int {pre}is_ok({rtname} r) {{ return r.tag != 0; }}")
+            out.append(f"static inline {c_type(et)} {pre}unwrap_ok({rtname} r) {{ if (!r.tag) pv_bounds_fail(\"ok() called on Err\"); return r.u.ok; }}")
+            out.append(f"static inline {c_type(vt)} {pre}unwrap_err({rtname} r) {{ if (r.tag) pv_bounds_fail(\"err() called on Ok\"); return r.u.err; }}")
+            okeq = self._elem_eq("a.u.ok", "b.u.ok", et)
+            erreq = self._elem_eq("a.u.err", "b.u.err", vt)
+            out.append(
+                f"static inline int {pre}eq({rtname} a, {rtname} b) {{\n"
+                f"    if (a.tag != b.tag) return 0;\n"
+                f"    return a.tag ? ({okeq}) : ({erreq});\n}}"
+            )
+            out.append(
+                f"static void pv_print_{suffix(rt)}({rtname} r) {{\n"
+                f"    if (r.tag) {{ fputs(\"Ok(\", stdout); {print_fn(et)}(r.u.ok); }} else {{ fputs(\"Err(\", stdout); {print_fn(vt)}(r.u.err); }}\n"
+                f"    putchar(')');\n}}"
+            )
+            out.append(
+                f"static PvStr pv_tostr_{suffix(rt)}({rtname} r) {{\n"
+                f"    if (r.tag) return pv_scat(pv_slit(\"Ok(\"), pv_scat({tostr_fn(et)}(r.u.ok), pv_slit(\")\")));\n"
+                f"    return pv_scat(pv_slit(\"Err(\"), pv_scat({tostr_fn(vt)}(r.u.err), pv_slit(\")\")));\n}}"
+            )
+        return "\n".join(out) + "\n" if out else ""
+
     def split_join_defs(self):
         return r'''
 static PvVec_str pv_ssplit(PvStr s, PvStr sep) {
@@ -4196,6 +4394,12 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             if self.overflow_check and deref(et).kind == "int":
                 return f"pv_neg_i64({ec})", et
             return f"(-({ec}))", et
+        if k == "tryop":
+            rt = self.node_ty(e["e"])
+            pre = result_prefix(rt)
+            tmp = self.fresh("r")
+            ec, _et = self.gen_expr(e["e"])
+            return f"({{ {c_type(rt)} {tmp} = {ec}; if (!{pre}is_ok({tmp})) return {tmp}; {tmp}.u.ok; }})", rt.elem
         if k == "binop":
             return self.gen_binop_expr(e)
         if k == "slice":
@@ -4531,6 +4735,13 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 if op == "!=":
                     return f"(!{eqfn}({lc}, {rc}))", T("bool")
                 raise PvError("enums only support == and != comparisons", line)
+            if lt.kind == "result" and rt.kind == "result":
+                eq = f"{result_prefix(lt)}eq({lc}, {rc})"
+                if op == "==":
+                    return f"({eq})", T("bool")
+                if op == "!=":
+                    return f"(!({eq}))", T("bool")
+                raise PvError("Results only support == and != comparisons", line)
             if lt.kind == "list" and rt.kind == "list":
                 eq = f"{vec_prefix(lt.elem)}eq({lc}, {rc})"
                 if op == "==":
@@ -4629,6 +4840,10 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             return "0", T("void")
         arg_tys = [self.node_ty(a) for a in e["args"]]
         arg_codes = [self.gen_expr(a)[0] for a in e["args"]]
+        if name in ("Ok", "Err"):
+            rt = self.node_ty(e)
+            fn = f"{result_prefix(rt)}{'ok' if name == 'Ok' else 'err'}"
+            return f"{fn}({self._clone_if(arg_codes[0], arg_tys[0])})", rt
         if name == "print":
             return "0", T("void")
         if name == "len":
@@ -4652,6 +4867,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             at = arg_tys[0]
             if at.kind in ("str", "list", "dict"):
                 return f"(({arg_codes[0]}).n != 0)", T("bool")
+            if at.kind == "result":
+                return f"{result_prefix(at)}is_ok({arg_codes[0]})", T("bool")
             if at.kind == "class":
                 return f"(({arg_codes[0]}) != NULL)", T("bool")
             return f"(({arg_codes[0]}) != 0)", T("bool")
@@ -4918,12 +5135,40 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             stmts.append("switch (" + tv + ".tag) { " + " ".join(cases) + " }")
             stmts.append(f"{rv};" if rv else "0;")
             return "({ " + " ".join(stmts) + " })", ret_ty
+        if ot.kind == "result":
+            pre = result_prefix(ot)
+            if name == "is_ok":
+                return f"{pre}is_ok({oc})", T("bool")
+            if name == "is_err":
+                return f"(!{pre}is_ok({oc}))", T("bool")
+            if name == "ok":
+                return f"{pre}unwrap_ok({oc})", ot.elem
+            if name == "err":
+                return f"{pre}unwrap_err({oc})", ot.val
+            if name == "unwrap_or":
+                tmp = self.fresh("r")
+                return f"({{ {c_type(ot)} {tmp} = {oc}; {tmp}.tag ? {tmp}.u.ok : ({arg_codes[0]}); }})", ot.elem
+            raise PvError(f"codegen: unknown Result method '{name}'", e["line"])
         if ot.kind == "class":
-            minfo = self.checker.classes[ot.cls]["methods"].get(name)
+            _owner = None
+            minfo = None
+            _q = ot.cls
+            _seen = set()
+            while _q and _q not in _seen:
+                _seen.add(_q)
+                _ci = self.checker.classes.get(_q)
+                if _ci is None:
+                    break
+                if name in _ci["methods"]:
+                    _owner = _q
+                    minfo = _ci["methods"][name]
+                    break
+                _q = _ci.get("base")
             if minfo is None:
                 raise PvError(f"codegen: class has no method '{name}'", e["line"])
             mnode = minfo["node"]
-            return self._emit_call(mnode['cname'], [oc], e["args"], mnode["sig"][0][1:], mnode["sig"][1]), mnode["sig"][1]
+            self_code = oc if _owner == ot.cls else f"(({cls_struct(_owner)}*)({oc}))"
+            return self._emit_call(mnode['cname'], [self_code], e["args"], mnode["sig"][0][1:], mnode["sig"][1]), mnode["sig"][1]
         if ot.kind == "dict":
             pre = map_prefix(ot)
             if name == "get":
@@ -5574,7 +5819,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             main_part = "\n".join(lines) + "\n"
             wrapper_parts = [self._gen_thread_wrapper(q) for q in self.thread_wrappers]
             parts = [self.header(), _SCALAR_AND_STR_HELPERS, self.vec_helper_defs(),
-                     self.map_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
+                     self.map_helper_defs(), self.result_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
                      self.enum_helper_defs(), self.trait_helper_defs()]
             return "".join(parts + body_parts + wrapper_parts + [main_part])
         for lname, lty in self.checker.global_conc.items():
@@ -5591,7 +5836,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         main_part = "\n".join(lines) + "\n"
         wrapper_parts = [self._gen_thread_wrapper(q) for q in self.thread_wrappers]
         parts = [self.header(), _SCALAR_AND_STR_HELPERS, self.vec_helper_defs(),
-                 self.map_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
+                 self.map_helper_defs(), self.result_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
                  self.enum_helper_defs(), self.trait_helper_defs()]
         return "".join(parts + body_parts + wrapper_parts + [main_part])
 
@@ -5972,10 +6217,124 @@ def _lsp_diagnostics(text):
     return diags
 
 
+_LSP_KEYWORDS = ["def", "return", "if", "elif", "else", "while", "for", "in", "break", "continue",
+                 "pass", "and", "or", "not", "import", "class", "needs", "enum", "trait", "impl",
+                 "extern", "match", "case", "as", "try", "except"]
+_LSP_BUILTINS = {
+    "print": "print(...)\n\nWrites values separated by spaces, then a newline.",
+    "len": "len(x) -> int\n\nLength of a str, list, or dict.",
+    "int": "int(x) -> int\n\nConvert a str/float/bool to int.",
+    "float": "float(x) -> float\n\nConvert a str/int to float.",
+    "bool": "bool(x) -> bool\n\nTruthiness of a value (nonempty containers, nonzero numbers, Ok results).",
+    "str": "str(x) -> str\n\nText representation of a value.",
+    "input": "input(prompt?) -> str\n\nRead one line from stdin (prompt printed first if given).",
+    "range": "range(stop) / range(start, stop[, step])\n\nInteger ranges, mainly in for loops.",
+    "flush": "flush()\n\nFlush stdout.",
+    "abs": "abs(x) -> int | float\n\nAbsolute value.",
+    "assert": "assert(cond[, message])\n\nAbort with message when cond is false (catchable as Assert).",
+    "assert_eq": "assert_eq(a, b)\n\nAbort unless a == b.",
+    "assert_ne": "assert_ne(a, b)\n\nAbort unless a != b.",
+    "Ok": "Ok(value) -> Result[T, E]\n\nSuccess case of Result[T, E].",
+    "Err": "Err(error) -> Result[T, E]\n\nFailure case of Result[T, E].",
+}
+_LSP_MODULE_FUNCS = {
+    "math": ["sqrt", "sin", "cos", "tan", "exp", "log", "pow", "floor", "ceil", "abs", "min", "max",
+             "sum_ints", "sum_floats", "mean_floats", "min_ints", "max_ints", "min_floats", "max_floats"],
+    "random": ["seed", "randint", "randbelow", "randfloat"],
+    "time": ["now", "clock", "sleep"],
+    "os": ["getenv", "setenv", "cwd", "system", "exit", "args"],
+    "fs": ["read_text", "write_text", "exists"],
+    "json": ["encode_str", "encode_int", "encode_float", "encode_bool", "encode_str_list"],
+    "base64": ["encode", "decode"],
+    "text": ["repeat", "reverse", "contains", "starts_with", "ends_with", "count", "builder", "push", "build", "size"],
+    "sort": ["sort_ints", "sort_floats", "sort_strs", "sort_bools"],
+    "search": ["binary_ints", "binary_floats", "contains_int", "contains_str", "index_of_int", "index_of_str"],
+    "bits": ["band", "bor", "bxor", "shl", "shr", "bnot", "popcount"],
+    "hash": ["fnv1a"],
+    "log": ["info", "warn", "error"],
+    "http": ["get", "status"],
+    "net": ["listen", "accept", "read", "write", "close"],
+    "thread": ["spawn", "join", "done"],
+}
+_LSP_GENERIC_METHODS = ["append", "pop", "insert", "remove", "index", "count", "reserve",
+                        "get", "contains", "keys", "values", "set",
+                        "upper", "lower", "strip", "replace", "split", "join",
+                        "is_ok", "is_err", "ok", "err", "unwrap_or"]
+
+
+def _lsp_user_defs(text):
+    defs = []
+    for raw in text.splitlines():
+        m = re.match(r"\s*(def|class|enum|trait|extern\s+fn)\s+([A-Za-z_][A-Za-z0-9_]*)", raw)
+        if m:
+            defs.append((m.group(2), m.group(1), raw.strip()[:160]))
+    return defs
+
+
+def _lsp_word_at(text, line_no, ch):
+    lines = text.splitlines()
+    if line_no < 0 or line_no >= len(lines):
+        return "", ""
+    s = lines[line_no]
+    ch = max(0, min(ch, len(s)))
+    a = ch
+    while a > 0 and (s[a - 1].isalnum() or s[a - 1] == "_"):
+        a -= 1
+    b = ch
+    while b < len(s) and (s[b].isalnum() or s[b] == "_"):
+        b += 1
+    return s[a:b], s[:ch]
+
+
+def _lsp_hover(text, line_no, ch):
+    word, _before = _lsp_word_at(text, line_no, ch)
+    if not word:
+        return None
+    for name, kind, sig in _lsp_user_defs(text):
+        if name == word:
+            return {"contents": {"kind": "markdown", "value": f"```pyvor\n{sig}\n```"}}
+    if word in _LSP_BUILTINS:
+        return {"contents": {"kind": "markdown", "value": "```pyvor\n" + _LSP_BUILTINS[word].split("\n\n")[0] + "\n```\n\n" + "\n\n".join(_LSP_BUILTINS[word].split("\n\n")[1:])}}
+    if word in MODULES:
+        return {"contents": {"kind": "markdown", "value": f"Pyvor built-in module `{word}`. Import with `import {word}`."}}
+    if word in _LSP_KEYWORDS:
+        return {"contents": {"kind": "markdown", "value": f"Pyvor keyword `{word}`."}}
+    return None
+
+
+def _lsp_completions(text, line_no, ch):
+    _word, before = _lsp_word_at(text, line_no, ch)
+    items = []
+
+    def add(label, kind, detail=""):
+        items.append({"label": label, "kind": kind, "detail": detail})
+
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z0-9_]*$", before)
+    if m:
+        recv = m.group(1)
+        if recv in _LSP_MODULE_FUNCS:
+            for fn in _LSP_MODULE_FUNCS[recv]:
+                add(fn, 3, f"{recv}.{fn}")
+        else:
+            for fn in _LSP_GENERIC_METHODS:
+                add(fn, 2, "method")
+        return items
+    for kw in _LSP_KEYWORDS:
+        add(kw, 14, "keyword")
+    for b in _LSP_BUILTINS:
+        add(b, 3, "built-in")
+    for mod in MODULES:
+        add(mod, 9, "built-in module")
+    for name, kind, sig in _lsp_user_defs(text):
+        add(name, 3 if kind == "def" else 7, sig)
+    return items
+
+
 def cmd_lsp(args):
     inp = sys.stdin.buffer
     out = sys.stdout.buffer
     shutdown_seen = False
+    docs = {}
 
     def send(obj):
         body = _json.dumps(obj).encode()
@@ -6020,7 +6379,8 @@ def cmd_lsp(args):
         if method == "initialize":
             if mid is not None:
                 send({"jsonrpc": "2.0", "id": mid, "result": {
-                    "capabilities": {"textDocumentSync": 1},
+                    "capabilities": {"textDocumentSync": 1, "hoverProvider": True,
+                                     "completionProvider": {"triggerCharacters": ["."]}},
                     "serverInfo": {"name": "pyvor-lsp", "version": VERSION}}})
             continue
         if method in ("textDocument/didOpen", "textDocument/didChange"):
@@ -6031,13 +6391,26 @@ def cmd_lsp(args):
             else:
                 changes = params.get("contentChanges") or []
                 text = changes[-1].get("text", "") if changes else ""
+            docs[uri] = text
             send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
                   "params": {"uri": uri, "diagnostics": _lsp_diagnostics(text)}})
             continue
         if method == "textDocument/didClose":
             td = params.get("textDocument") or {}
+            docs.pop(td.get("uri", ""), None)
             send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
                   "params": {"uri": td.get("uri", ""), "diagnostics": []}})
+            continue
+        if method in ("textDocument/hover", "textDocument/completion"):
+            td = params.get("textDocument") or {}
+            pos = params.get("position") or {}
+            text = docs.get(td.get("uri", ""), "")
+            if method == "textDocument/hover":
+                res = _lsp_hover(text, pos.get("line", 0), pos.get("character", 0))
+            else:
+                res = _lsp_completions(text, pos.get("line", 0), pos.get("character", 0))
+            if mid is not None:
+                send({"jsonrpc": "2.0", "id": mid, "result": res})
             continue
         if method == "initialized":
             continue
