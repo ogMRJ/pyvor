@@ -9,7 +9,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: MRJ-Badshah/pyvor-cpp
+          repository: ogMRJ/pyvor-cpp
           path: pyvor-cpp-src
       - name: Build pyvorc
         working-directory: pyvor-cpp-src
