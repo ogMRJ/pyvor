@@ -304,6 +304,11 @@ class Parser:
             fd = self.parse_funcdef()
             fd["async"] = True
             return fd
+        if self.at_name("scope"):
+            self.advance()
+            self.expect(":")
+            body = self.parse_suite()
+            return nd("scope", t.line, body=body)
         if self.at_name("def"):
             if not top:
                 raise PvError("Pyvor v0.1: functions must be defined at the top level", t.line)
@@ -628,10 +633,17 @@ class Parser:
                     break
             self.expect(">")
         base = None
+        base_targs = []
         if self.accept("("):
             parts = [self.expect_name("a base class name").val]
             while self.accept("."):
                 parts.append(self.expect_name("a base class name after '.'").val)
+            if self.accept("["):
+                while True:
+                    base_targs.append(self.parse_type())
+                    if not self.accept(","):
+                        break
+                self.expect("]")
             self.expect(")")
             base = parts
         self.expect(":")
@@ -653,7 +665,7 @@ class Parser:
                 body.append(item)
         if self.peek().type == "DEDENT":
             self.advance()
-        return nd("classdef", t.line, name=name.val, nameline=name.line, body=body, tparams=tparams, base=base)
+        return nd("classdef", t.line, name=name.val, nameline=name.line, body=body, tparams=tparams, base=base, base_targs=base_targs)
 
     def parse_simple_stmt(self):
         t = self.peek()
@@ -1546,11 +1558,24 @@ class Checker:
         qual = node["qualname"]
         cinfo = self.classes[qual]
         if node.get("base"):
-            if node.get("tparams"):
-                raise PvError("generic classes cannot inherit yet", node["line"])
-            bq = self._resolve_named(".".join(node["base"]), self.classes)
-            if bq is None:
-                raise PvError(f"unknown base class '{'.'.join(node['base'])}'", node["line"])
+            bq = ".".join(node["base"])
+            if node.get("base_targs"):
+                if node.get("tparams"):
+                    raise PvError("generic subclass inheritance is not supported yet", node["line"])
+                tq = self._resolve_named(bq, self.class_templates)
+                if tq is None:
+                    raise PvError(f"unknown generic base class '{bq}'", node["line"])
+                tpl = self.class_templates[tq]
+                if len(node["base_targs"]) != len(tpl["tparams"]):
+                    raise PvError(f"generic base '{bq}' takes {len(tpl['tparams'])} type argument(s), got {len(node['base_targs'])}", node["line"])
+                arg_tys = [self._ann_ty(a, node["line"]) for a in node["base_targs"]]
+                bq = self._instantiate_class(tq, arg_tys, node["line"])
+            else:
+                if node.get("tparams"):
+                    raise PvError("generic classes cannot inherit yet", node["line"])
+                bq = self._resolve_named(bq, self.classes)
+                if bq is None:
+                    raise PvError(f"unknown base class '{'.'.join(node['base'])}'", node["line"])
             if bq == qual:
                 raise PvError("a class cannot inherit from itself", node["line"])
             cinfo["base"] = bq
@@ -1781,6 +1806,8 @@ class Checker:
 
     def _instantiate_class(self, tq, arg_tys, line):
         tpl = self.class_templates[tq]
+        if tpl["node"].get("base"):
+            raise PvError("generic templates with base classes are not supported yet", line)
         key = (tq, tuple(show_ty(a) for a in arg_tys))
         if key in self.class_instantiations:
             return self.class_instantiations[key]
@@ -1799,7 +1826,8 @@ class Checker:
             for item in node_copy["body"]:
                 if item["k"] == "annassign":
                     fields.append((item["name"], self._ann_ty(item["ann"], item["line"]), item["expr"]))
-            cinfo = {"node": node_copy, "prefix": tpl["prefix"], "fields": fields, "methods": {}}
+            cinfo = {"node": node_copy, "prefix": tpl["prefix"], "fields": fields, "methods": {},
+                     "base": None, "own_fields": fields, "fields_ready": True}
             self.classes[conc] = cinfo
             for item in node_copy["body"]:
                 if item["k"] == "funcdef":
@@ -1993,6 +2021,9 @@ class Checker:
             joined = set.intersection(*case_defs) if case_defs else set(before)
             self.definite = (joined | before) - (all_bindings - before)
             s["resolved"] = resolved
+            s["ty"] = T("void")
+        elif k == "scope":
+            self.check_block(s["body"])
             s["ty"] = T("void")
         elif k == "while":
             self.unify(self.check_expr(s["cond"]), T("bool"), s["cond"]["line"], "while condition must be bool")
@@ -3554,6 +3585,13 @@ static int64_t pv_thread_start(void* (*fn)(void*), void* data) { (void)fn; free(
 static void pv_thread_join(int64_t id) { (void)id; }
 static int64_t pv_thread_done(int64_t id) { (void)id; return 1; }
 #endif
+typedef struct PvScopeEnt { int64_t tid; volatile int* done; struct PvScopeEnt* next; } PvScopeEnt;
+static _Thread_local PvScopeEnt** pv_scope_cur_slot = NULL;
+static void pv_scope_register(int64_t tid, volatile int* done) {
+    if (!pv_scope_cur_slot) return;
+    PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
+    e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;
@@ -4428,10 +4466,11 @@ class Gen:
                 + _assigns +
                 f"    b->done = 0;\n"
                 f"#ifndef __wasi__\n"
-                f"    PvTask_{_san} t; t.box = b; t.tid = pv_thread_start(pv_task_thread_{_san}, b); return t;\n"
+                f"    PvTask_{_san} t; t.box = b; t.tid = pv_thread_start(pv_task_thread_{_san}, b); pv_scope_register(t.tid, &b->done); return t;\n"
                 f"#else\n"
                 + (f"    (void){_real}({_callargs});\n" if _ret.kind == "void" else f"    b->result = {_real}({_callargs});\n")
                 + f"    b->done = 1;\n"
+                f"    pv_scope_register(-1, &b->done);\n"
                 f"    PvTask_{_san} t; t.box = b; t.tid = -1; return t;\n"
                 f"#endif\n}}"
             )
@@ -5326,17 +5365,20 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 _params, _ret = _fd["sig"]
                 wname = self._thr_name(qual)
                 if not _params:
-                    return f"pv_thread_start({wname}, NULL)", T("thread")
+                    _tid = self.fresh("tid")
+                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, NULL); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})", T("thread")
                 pty = deref(_params[0])
                 ac = codes[1]
                 at = tys[1]
                 if pty.kind == "class":
-                    return f"pv_thread_start({wname}, (void*)({ac}))", T("thread")
+                    _tid = self.fresh("tid")
+                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, (void*)({ac})); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})", T("thread")
                 ac = self._copy_for_assign(ac, at, args[1])
                 ac = self._retain_if_borrowed_str(ac, at, args[1])
                 bt = self.fresh("box")
+                _tid = self.fresh("tid")
                 return ("({ " + f"{c_type(pty)}* {bt} = ({c_type(pty)}*)malloc(sizeof({c_type(pty)})); "
-                        f"*{bt} = {ac}; pv_thread_start({wname}, {bt}); }})"), T("thread")
+                        f"*{bt} = {ac}; int64_t {_tid} = pv_thread_start({wname}, {bt}); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})"), T("thread")
             if name == "join":
                 return f"pv_thread_join({codes[0]})", T("void")
             if name == "done":
@@ -5493,12 +5535,20 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                     tmp = self.fresh("p")
                     lines.append(f"{ind}PvStr {tmp} = {ac};")
                     lines.append(f"{ind}{print_fn(at)}({tmp});")
-                    temps.append(tmp)
+                    temps.append(f"pv_str_decref({tmp});")
+                elif deref(at).kind in ("list", "dict") and self._is_temp_container(a):
+                    tmp = self.fresh("c")
+                    lines.append(f"{ind}{c_type(at)} {tmp} = {ac};")
+                    lines.append(f"{ind}{print_fn(at)}({tmp});")
+                    if deref(at).kind == "list":
+                        temps.append(f"{vec_prefix(deref(at).elem)}free({tmp});")
+                    else:
+                        temps.append(f"{map_prefix(deref(at))}free({tmp});")
                 else:
                     lines.append(f"{ind}{print_fn(at)}({ac});")
             lines.append(f"{ind}putchar('\\n');")
             for t in temps:
-                lines.append(f"{ind}pv_str_decref({t});")
+                lines.append(f"{ind}{t}")
             return lines
         if (e["k"] == "method" and e["name"] == "exit" and e["obj"]["k"] == "name"
                 and e["obj"]["id"] == "os"):
@@ -5808,6 +5858,18 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             cc, _ct = self.gen_expr(s["cond"])
             lines = [f"{ind}while (({cc}) != 0) {{"]
             lines.extend(self.gen_stmts(s["body"], level + 1, funcdef))
+            lines.append(f"{ind}}}")
+            return lines
+        if k == "scope":
+            uid = self.counter
+            self.counter += 1
+            lines = [f"{ind}{{",
+                     f"{ind}    PvScopeEnt* _pv_scope{uid} = NULL;",
+                     f"{ind}    PvScopeEnt** _pv_prev{uid} = pv_scope_cur_slot;",
+                     f"{ind}    pv_scope_cur_slot = &_pv_scope{uid};"]
+            lines.extend(self.gen_stmts(s["body"], level + 1, funcdef))
+            lines.append(f"{ind}    pv_scope_cur_slot = _pv_prev{uid};")
+            lines.append(f"{ind}    for (PvScopeEnt* _pv_e{uid} = _pv_scope{uid}; _pv_e{uid}; _pv_e{uid} = _pv_e{uid}->next) {{ if (!*_pv_e{uid}->done) pv_thread_join(_pv_e{uid}->tid); }}")
             lines.append(f"{ind}}}")
             return lines
         if k == "for":

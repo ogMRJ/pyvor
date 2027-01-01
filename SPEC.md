@@ -197,11 +197,13 @@ arguments are copied). The LSP (`pyvor lsp`) provides diagnostics, hover, and co
 (name-based: builtin/user definitions, module members after `.`, generic
 methods otherwise; no scope resolution or signature help); there is no
 debugger. `fmt` is line-based. Builds
-cache the compiled binary by generated-C hash, but the frontend
-recompiles every run. Strings are reference-counted and freed (including
+cache generated C and the compiled binary by source hash, but the frontend
+still parses and type-checks on every run (no incremental checking).
+Strings are reference-counted and freed (including
 temporaries at assignment, return, print, and loop-variable rebinding);
-lists/dicts are freed at scope exit and on reassignment, but discarded
-container expression temporaries may leak in long-running loops.
+lists/dicts are freed at scope exit and on reassignment, and discarded
+statement/print-argument temporaries are freed, but container temporaries
+discarded inside nested expressions may still leak in long-running loops.
 HTTP/net/thread modules are native-only; task boxes are not freed after
 `await`. The C++ compiler is not yet
 self-hosted (see §1).
