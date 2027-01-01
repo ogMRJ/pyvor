@@ -710,14 +710,17 @@ class Parser:
         return self.parse_comparison()
 
     def parse_comparison(self):
+        import copy as _copy
         left = self.parse_add()
-        if self.peek().val in ("==", "!=", "<", "<=", ">", ">="):
+        result = None
+        prev = left
+        while self.peek().val in ("==", "!=", "<", "<=", ">", ">="):
             t = self.advance()
             right = self.parse_add()
-            if self.peek().val in ("==", "!=", "<", "<=", ">", ">="):
-                raise PvError("chained comparisons are not supported in Pyvor v0.1", self.peek().line)
-            return nd("binop", t.line, op=t.val, l=left, r=right)
-        return left
+            node = nd("binop", t.line, op=t.val, l=prev, r=right)
+            result = node if result is None else nd("binop", t.line, op="and", l=result, r=node)
+            prev = _copy.deepcopy(right)
+        return result if result is not None else left
 
     def parse_add(self):
         left = self.parse_mul()
@@ -6257,16 +6260,127 @@ def build_llvm_native(srcfile, out_path, opt="2", march_native=False, overflow_c
                 pass
 
 
+def cmd_repl(args):
+    history = ""
+    prev_out = ""
+    chunk = []
+
+    def try_compile(source):
+        with tempfile.NamedTemporaryFile("w", suffix=".pv", delete=False,
+                                         dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as fh:
+            fh.write(source)
+            path = fh.name
+        try:
+            return compile_entry(path), None
+        except PvError as e:
+            return None, e
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def run_source(source):
+        code, err = try_compile(source)
+        if err is not None:
+            return None, None, err
+        exe = os.path.join(tempfile.gettempdir(), f"pyvor_repl_{os.getpid()}")
+        build_c(code, exe, "2")
+        try:
+            r = subprocess.run([os.path.abspath(exe)], capture_output=True, text=True)
+            return r.stdout, r.returncode, None
+        finally:
+            try:
+                os.unlink(exe)
+            except OSError:
+                pass
+
+    def is_expr(text):
+        try:
+            toks = lex(text + "\n")
+            p = Parser(toks)
+            e = p.parse_expr()
+            while p.peek().type == "NEWLINE":
+                p.advance()
+            if p.peek().type != "EOF":
+                return False
+            if e["k"] == "call" and e["fn"]["k"] == "name" and e["fn"]["id"] == "print":
+                return False
+            return True
+        except Exception:
+            return False
+
+    def emit_delta(out):
+        if out.startswith(prev_out):
+            sys.stdout.write(out[len(prev_out):])
+        else:
+            sys.stdout.write(out)
+        sys.stdout.flush()
+
+    def process(text):
+        nonlocal history, prev_out
+        raw = text if text.endswith("\n") else text + "\n"
+        candidates = []
+        if "\n" not in text.strip() and is_expr(text):
+            candidates.append("print(" + text.strip() + ")\n")
+        candidates.append(raw)
+        last_err = None
+        for cand in candidates:
+            out, rc, err = run_source(history + cand)
+            if err is not None:
+                last_err = err
+                continue
+            if rc != 0:
+                if out:
+                    emit_delta(out)
+                print(f"runtime error (exit {rc})", file=sys.stderr)
+                return
+            emit_delta(out)
+            prev_out = out
+            history += raw
+            return
+        print(f"error: {last_err.msg if last_err else 'compile failed'}", file=sys.stderr)
+
+    print("Pyvor REPL — type Pyvor code, blank line ends a block, 'exit' quits")
+    while True:
+        try:
+            line = input("... " if chunk else ">>> ")
+        except EOFError:
+            if chunk:
+                process("\n".join(chunk) + "\n")
+            break
+        except KeyboardInterrupt:
+            chunk = []
+            print()
+            continue
+        stripped = line.strip()
+        if not chunk and stripped in ("exit", "quit"):
+            break
+        if stripped == "":
+            if chunk:
+                process("\n".join(chunk) + "\n")
+                chunk = []
+            continue
+        chunk.append(line)
+        opens_block = stripped.endswith(":")
+        indented = line[:1] in (" ", "\t")
+        if not opens_block and not indented and len(chunk) == 1:
+            process(chunk[0] + "\n")
+            chunk = []
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print("Pyvor 0.1.0 — a Python-shaped language compiled to fast native code")
         print("usage:")
-        print("  pyvor run FILE.pv")
+        print("  pyvor run FILE.pv [-- USERARGS...]")
         print("  pyvor build FILE.pv [-o OUT] [--emit-c FILE.c] [--emit-llvm FILE.ll] [-O0..3] [--march=native] [--overflow=check|wrap] [--target native|wasm|llvm]")
         print("  pyvor check FILE.pv [--json]")
         print("  pyvor test [PATH...]              run test_*.pv / *_test.pv files")
         print("  pyvor fmt [--check] FILE...       format source in place")
         print("  pyvor lsp                         language server (stdio, diagnostics)")
+        print("  pyvor repl                        interactive REPL")
         print("  pyvor init [NAME]                 scaffold a project")
         print("  pyvor add <name|path|git-url>     install a package into .pyvor/packages")
         print("  pyvor install | remove <name> | list")
@@ -6275,8 +6389,10 @@ def main(argv):
         print(f"Pyvor {VERSION}")
         return 0
     cmd = argv[0]
-    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp"):
+    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl"):
         try:
+            if cmd == "repl":
+                return cmd_repl(argv[1:])
             if cmd == "lsp":
                 return cmd_lsp(argv[1:])
             if cmd == "fmt":
@@ -6328,6 +6444,7 @@ def main(argv):
     emit_llvm = None
     march_native = False
     overflow_check = True
+    user_args = []
     i = 1
     while i < len(args):
         a = args[i]
@@ -6373,6 +6490,9 @@ def main(argv):
         elif a.startswith("-O") and len(a) > 2:
             opt = a[2:]
             i += 1
+        elif a == "--":
+            user_args = args[i + 1:]
+            break
         else:
             print(f"unknown option '{a}'", file=sys.stderr)
             return 2
@@ -6437,7 +6557,7 @@ def main(argv):
             build_c(c_code, out, opt, march_native, overflow_check)
             try:
                 try:
-                    r = subprocess.run([os.path.abspath(out)])
+                    r = subprocess.run([os.path.abspath(out)] + user_args)
                 except OSError as _e:
                     raise PvError(f"cannot execute built program '{out}': {_e.strerror or _e}")
                 return r.returncode

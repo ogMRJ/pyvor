@@ -229,7 +229,7 @@ Notes: `math.min/max/abs` evaluate each argument once only if it is a plain valu
 ## CLI Commands
 
 ```
-pyvor run <file.pv>                    Compile and run
+pyvor run <file.pv> [-- USERARGS...]  Compile and run (args after -- go to the program)
 pyvor build <file.pv> [-o OUT]         Compile to a native binary (default -O2)
 pyvor build <file.pv> --emit-c FILE.c  Only emit the generated C backend
 pyvor build <file.pv> --emit-llvm F.ll Emit LLVM IR (via clang -emit-llvm)
@@ -241,6 +241,7 @@ pyvor build <file.pv> -O3              Optimization level 0-3
 pyvor check <file.pv> [--json]         Parse + type-check only (JSON diagnostics)
 pyvor fmt [--check] <file.pv>...       Format source in place (line-based)
 pyvor test [PATH...]                   Run tests/test_*.pv / *_test.pv files
+pyvor repl                             Interactive REPL (blank line ends a block)
 pyvor init [NAME]                    Scaffold a project (pyvor.toml)
 pyvor add <name|path|git-url>        Install a package into .pyvor/packages
 pyvor install | remove <name> | list Install deps / remove / list packages
@@ -293,8 +294,8 @@ and  or  not  import  class  needs
 ## Limitations & roadmap
 
 - Functions cannot see top-level variables; pass values as parameters.
-- Intermediate strings/lists are not freed yet (fine for short-lived programs).
-- No class inheritance, async, or debugger yet. `pyvor lsp` provides diagnostics only (no hover/completion).
+- Strings are reference-counted and freed; lists/dicts are freed at scope exit and on reassignment, but discarded container temporaries may leak in long-running loops.
+- No class inheritance or async yet (threads exist via the `thread` module). No debugger yet. `pyvor lsp` provides diagnostics only (no hover/completion).
 - WebAssembly output needs `emcc`, or `clang` + `wasi-libc` (+ wasm32 compiler-rt builtins); verified with clang 21 + wasi-libc on Linux, run via a WASI runtime (Node's `--experimental-wasi-unstable-preview1` works). The LLVM backend needs `clang`. Test-mode `setjmp` recovery is native-only (assert failures abort under WASI).
 - Dict iteration order is hash order — sort keys first if output must be deterministic.
 - Roadmap: full container-temporary freeing in loops, direct (non-C) LLVM emission and self-hosting, `Result` types, async, richer LSP/debugger, SIMD intrinsics.

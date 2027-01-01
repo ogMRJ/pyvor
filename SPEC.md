@@ -71,6 +71,8 @@ compile errors (`may be used before assignment`).
 
 - `/` always yields `float`. `//` floors toward −∞. `%` takes the divisor's
   sign. Division/modulo by zero is a runtime error.
+- Comparisons may chain: `0 <= x < 10` means `(0 <= x) and (x < 10)` (the
+  middle expression is evaluated twice).
 - **Integer overflow is checked by default**: `+`, `-`, `*`, unary `-`, and
   the `INT64_MIN / -1` cases abort with `integer overflow`. Opt out for a
   whole program with `--overflow=wrap` (two's-complement wrap, `-fwrapv`).
@@ -156,9 +158,10 @@ User modules/packages install under `.pyvor/packages` via
 (line-based formatter). Package installs record `name version source`
 entries in `pyvor.lock`, `lsp` (diagnostics language server over stdio). `CC` env
 var selects the C compiler (otherwise
-`cc`, `gcc`, `clang` are probed in order). Note: `pyvor run` does not
-forward arguments to the program yet; build a binary for `os.args()`
-programs.
+`cc`, `gcc`, `clang` are probed in order). `pyvor run FILE.pv -- USERARGS...`
+forwards everything after `--` to the program (see also `os.args()` in built
+binaries). `pyvor repl` is an interactive REPL: history is recompiled per
+entry, bare expressions auto-print, a blank line ends a block.
 
 ## 12. Limitations (0.1.x)
 

@@ -1,0 +1,20 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: MRJ-Badshah/pyvor-cpp
+          path: pyvor-cpp-src
+      - name: Build pyvorc
+        working-directory: pyvor-cpp-src
+        run: g++ -std=c++17 -O2 -o pyvorc main.cc
+      - name: Regression suite (Python bootstrap compiler)
+        run: bash tests/run_regression.sh
+      - name: Regression suite (pyvorc)
+        run: PYVOR=$PWD/pyvor-cpp-src/pyvorc bash tests/run_regression.sh
