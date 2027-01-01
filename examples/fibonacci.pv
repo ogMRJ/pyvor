@@ -1,0 +1,19 @@
+# Recursion and a loop. Note: fib_loop needs no type annotations at all —
+# Pyvor infers int everywhere from the literals and operations.
+
+def fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def fib_loop(n):
+    a = 0
+    b = 1
+    for _ in range(n):
+        t = a + b
+        a = b
+        b = t
+    return a
+
+print(fib(15))
+print(fib_loop(50))

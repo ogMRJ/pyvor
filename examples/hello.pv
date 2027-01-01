@@ -1,0 +1,9 @@
+# Pyvor hello: Python-shaped syntax, compiled to native code.
+
+def greet(name: str) -> str:
+    return "Hello, " + name + "!"
+
+who = "world"
+print(greet(who))
+print(f"Pyvor runs {2 + 3} examples")
+print(len(who))

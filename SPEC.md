@@ -1,0 +1,186 @@
+# Pyvor Language Specification
+
+Version 0.1.x. This document describes the language as implemented by the
+bootstrap compiler in `pyvor.py`. Where the spec and the compiler disagree,
+the compiler wins — please file the discrepancy.
+
+## 1. Overview
+
+Pyvor is a statically typed, compiled language with Python-shaped syntax.
+Programs compile to native code (via generated C and cc/gcc/clang, or via
+LLVM IR with `--target llvm`), WebAssembly (emcc/clang + wasi-libc), and are
+intended for both humans and AI coding agents.
+
+The reference compiler is the native C++ implementation in `pyvor-cpp/`
+(single `pyvorc` binary, no Python dependency, Linux + Windows). The
+original Python bootstrap compiler (`pyvor.py`) is retained as a
+behavioural oracle; both must produce identical program output. The
+endgame is self-hosting: rewriting the C++ compiler in Pyvor itself once
+the language surface is frozen, verified by stage1/stage2 rebuilds.
+
+## 2. Lexical structure
+
+- Source files use the `.pv` extension, UTF-8, indentation-based blocks.
+- Keywords (17): `def return if elif else while for in break continue pass
+  and or not import class needs`. `needs` and `as` (in `import x as y`) are
+  contextual. `True`/`False` are boolean literals.
+- Comments start with `#`. Strings use single or double quotes; f-strings
+  (`f"...{expr}..."`) interpolate expressions.
+
+## 3. Types
+
+- `int` — signed 64-bit, unboxed. `float` — IEEE-754 double. `bool`.
+  `str` — immutable (pointer, length) byte string; literals are views.
+- `list[T]` — homogeneous contiguous array. `dict[K, V]` — hash map.
+- Class types declared with `class Name:` (fields with optional defaults,
+  methods with `self`; no inheritance in 0.1.x).
+- `builder` — mutable string builder from `text.builder()` (see §7).
+- `void` — no value.
+- Types are inferred statically. Annotations are optional; a variable's
+  type is fixed by its first assignment/declaration and cannot change.
+
+## 4. Value semantics for containers
+
+Lists and dicts are **value types**: assignment, return, and insertion
+into another container **copy** the container (shallow copy of elements;
+nested containers are copied when they are themselves assigned), so two
+variables never share a backing buffer through assignment.
+**Function parameters are the exception**: `list`/`dict`/`builder`
+parameters are passed by reference, so callee mutations (`append`, `pop`,
+`set`, index assignment) are visible to the caller when the argument is a
+variable or object field, Python-style. Temporary arguments are
+materialized copies (mutations to them are not visible). Strings are
+immutable values, reference-counted and freed deterministically
+(§12). Class instances are references (shared).
+
+Loop variables over a list/dict iterate over a snapshot copy. The snapshot
+clone is elided when the compiler proves the loop body cannot mutate or
+escape the iterated container (direct appends/index-assignments/method
+calls, or passing it to a by-reference container parameter); observable
+snapshot semantics are unchanged either way.
+
+## 5. Definite assignment
+
+A variable may be read only if it is assigned on **every** path reaching
+the read (definite-assignment analysis at compile time). Assigning inside
+one `if` branch, inside a loop body, or merely declaring `x: int` without
+a value does not make a variable readable afterwards. Violations are
+compile errors (`may be used before assignment`).
+
+## 6. Arithmetic semantics
+
+- `/` always yields `float`. `//` floors toward −∞. `%` takes the divisor's
+  sign. Division/modulo by zero is a runtime error.
+- **Integer overflow is checked by default**: `+`, `-`, `*`, unary `-`, and
+  the `INT64_MIN / -1` cases abort with `integer overflow`. Opt out for a
+  whole program with `--overflow=wrap` (two's-complement wrap, `-fwrapv`).
+  Checked arithmetic costs performance in tight numeric loops (measured up
+  to ~2× with gcc, less with clang); use `--overflow=wrap` for hot loops
+  whose bounds you have proven.
+- Indexing is bounds-checked; negative indices count from the end.
+  Out-of-range access is a runtime error. Slicing clamps like Python.
+
+## 7. Strings and building strings
+
+Concatenating in a loop (`s = s + c`) copies the string every iteration
+(quadratic). Use the builder for incremental construction:
+
+```
+import text
+b = text.builder()
+text.push(b, "chunk")     # statement form, b must be a variable
+s = text.build(b)         # -> str
+n = text.size(b)          # bytes so far
+```
+
+Building a 20,000-character string this way peaks at ~2 MB RSS, versus
+~197 MB for naive concatenation.
+
+## 8. Control flow and functions
+
+- `if/elif/else`, `while`, `for x in iterable`, `break`, `continue`,
+  comprehensions `[expr for x in xs if cond]`.
+- Functions are top-level only and cannot read globals; pass data as
+  parameters. Recursion is supported. List/dict/builder parameters are
+  passed by reference (§4).
+- `def f() -> void needs { io }:` declares capabilities. Once `needs` is
+  declared, the compiler enforces it inside the function. Capabilities:
+  `io` (print/input/assert/http/net), `fs`, `os`, `random`, `time`.
+- **Error handling:** `try:` with one or more `except:` clauses
+  (optionally `except Kind as e:` where Kind is `Overflow`, `DivZero`,
+  `Bounds`, `Assert`, `Io`, or `Runtime`, and `e` binds the message)
+  catches runtime errors (bounds, division, overflow, missing dict
+  keys/files, failed asserts). Implemented with setjmp/longjmp; on the
+  WASI target the body runs uncaught. Variables modified between
+  `setjmp` and a caught error have the usual C caveat — do not rely on
+  partially-updated locals in the handler.
+- **Generic functions:** `def f<T>(x: T) -> T:` with type parameters
+  inferred from arguments; the compiler monomorphizes one copy per
+  distinct instantiation (including recursive instantiations).
+- **Enums:** `enum Name:` with unit and payload variants, constructed as
+  `Name.Variant(...)` / `Name.Unit`, matched with exhaustive
+  `match`/`case` statements binding payload fields positionally, plus a
+  `_` wildcard. `==`/`!=` compare tag and payload.
+- **Traits:** `trait Name:` declares method signatures;
+  `impl Trait for Class:` adds conforming methods to a class. A trait
+  name may annotate parameters/variables/returns; values carry a class
+  tag and method calls dispatch to the implementing class. Assigning a
+  class that does not implement the trait is a compile error.
+- **FFI:** `extern fn name(params) -> ret` (optionally `= "csymbol"`)
+  declares a C function linked from libm/libc. Parameter/return types
+  are restricted to `int`/`float`/`bool`/`void` in 0.1.x, and the C
+  prototype must match those widths.
+
+## 9. Output
+
+`print(a, b, c)` writes the values separated by single spaces, then a
+newline. Errors detected at compile time are reported as `file:line`
+(process exit 1) or as JSON with `pyvor check --json`.
+
+## 10. Modules
+
+Built-in: `math`, `random`, `time`, `os` (incl. `os.args()` — program
+arguments excluding argv[0]), `fs`, `json`, `base64`, `text` (incl.
+builder), `sort`, `search`, `bits`, `hash`, `log`, `http`
+(`http.get(url)`, `http.status(url)` — curl-backed, native targets only),
+`net` (`listen/accept/read/write/close` — native targets only).
+User modules/packages install under `.pyvor/packages` via
+`pyvor init/add/install/remove/list`; see README.
+
+## 11. CLI
+
+`run`, `build` (`-O0..3`, `--march=native`, `--overflow=check|wrap`,
+`--emit-c`, `--emit-llvm`, `--target native|wasm|llvm`), `check [--json]`
+(reports all collected type errors at once), `test`,
+`init`, `add`, `install`, `remove`, `list`, `fmt [--check] FILE...`
+(line-based formatter). Package installs record `name version source`
+entries in `pyvor.lock`, `lsp` (diagnostics language server over stdio). `CC` env
+var selects the C compiler (otherwise
+`cc`, `gcc`, `clang` are probed in order). Note: `pyvor run` does not
+forward arguments to the program yet; build a binary for `os.args()`
+programs.
+
+## 12. Limitations (0.1.x)
+
+No `Result`-typed errors (`try/except` is catch-all with optional error
+kind filters: `Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`,
+`Runtime`), no async, no class inheritance, no generic trait methods.
+Threads exist via the `thread` module (`spawn` by function name with 0/1
+arguments, `join`, `done`; class-object arguments are shared, scalar/list
+arguments are copied). The LSP (`pyvor lsp`) provides diagnostics only
+(no hover/completion); there is no debugger. `fmt` is line-based. Builds
+cache the compiled binary by generated-C hash, but the frontend
+recompiles every run. Strings are reference-counted and freed (including
+temporaries at assignment, return, print, and loop-variable rebinding);
+lists/dicts are freed at scope exit and on reassignment, but discarded
+container expression temporaries may leak in long-running loops.
+HTTP/net/thread modules are native-only. The C++ compiler is not yet
+self-hosted (see §1).
+
+## 13. Versioning policy
+
+Pyvor is pre-1.0: **no stability guarantee**. Minor version bumps may
+change syntax or semantics (each change is listed in the README changelog
+when adopted). Once 1.0 ships, breaking changes will require a major
+version bump. Programs pinned to a version should record it in
+`pyvor.toml`.

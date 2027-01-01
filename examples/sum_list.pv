@@ -1,0 +1,17 @@
+# Lists are homogeneous contiguous arrays (like Rust Vec / C++ vector),
+# not Python object lists. Elements are unboxed.
+
+xs: list[int] = [10, 20, 30]
+xs.append(40)
+
+total = 0
+for x in xs:
+    total += x
+
+print(total)
+print(len(xs))
+print(xs[1] + xs[-1])
+
+scores = [1.5, 2.5]
+print(scores[0] + scores[1])
+print(xs)

@@ -1,0 +1,11 @@
+# strutil — example Pyvor registry package. Library modules contain only
+# imports, classes and functions.
+
+def shout(s: str) -> str:
+    return s.strip().upper() + "!"
+
+def twice(s: str) -> str:
+    return s + s
+
+def is_blank(s: str) -> bool:
+    return len(s.strip()) == 0

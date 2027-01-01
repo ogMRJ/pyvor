@@ -1,0 +1,23 @@
+# Strings are (pointer, length) values. Literals cost no allocation;
+# concatenation and methods allocate a new string.
+
+s = "  Hello Pyvor  "
+print(s.strip().upper())
+print(s.strip().lower())
+print("Pyvor" + " is fast")
+
+name = "AI"
+print(f"{name} and human write Pyvor")
+print(len("pv"))
+print("abc"[1])
+
+word = "speed"
+print(word.replace("speed", "swift"))
+
+parts = "a,b,c".split(",")
+print(len(parts))
+print(parts[1])
+print(",".join(parts))
+
+print(str(42) + "!")
+print(int("40") + 2)

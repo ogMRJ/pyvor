@@ -1,0 +1,60 @@
+# Built-in modules: import once, use module.function() everywhere.
+
+import math
+import random
+import time
+import os
+import fs
+import json
+import base64
+import text
+import sort
+import search
+import bits
+import hash
+import log
+
+# math
+print(math.sqrt(144.0))
+print(math.floor(3.7))
+print(math.min(4, 9))
+print(math.max(4.5, 9.25))
+print(math.pi > 3.14)
+print(math.sum_ints([1, 2, 3, 4]))
+print(math.mean_floats([1.0, 2.0, 3.0]))
+
+# random (deterministic with a fixed seed)
+random.seed(42)
+print(random.randint(1, 100))
+print(random.randint(1, 100))
+
+# sort + search
+xs = [5, 2, 9, 1]
+sorted_xs = sort.sort_ints(xs)
+print(sorted_xs)
+print(search.binary_ints(sorted_xs, 9))
+print(search.index_of_str(["a", "b", "c"], "c"))
+
+# bits + hash
+print(bits.popcount(255))
+print(bits.shl(1, 10))
+print(hash.fnv1a("hello") == hash.fnv1a("hello"))
+
+# text + base64 + json
+print(text.reverse("abc"))
+print(text.contains("hello", "ell"))
+print(base64.decode(base64.encode("Pyvor")))
+print(json.encode_str_list(["a", "b"]))
+print(json.encode_str("he said \"hi\""))
+
+# fs + os + time
+fs.write_text("/tmp/opencode/pyvor_modules.txt", "stored")
+print(fs.read_text("/tmp/opencode/pyvor_modules.txt"))
+print(fs.exists("/tmp/opencode/pyvor_modules.txt"))
+print(os.getenv("PYVOR_UNSET_VAR_XYZ") == "")
+
+start = time.now()
+time.sleep(0.01)
+print(time.now() >= start)
+
+log.info("modules example done")

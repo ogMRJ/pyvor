@@ -1,0 +1,55 @@
+# Classes, dicts, comprehensions, slicing, declared effects and asserts.
+# The post-v0.1 core language in one program. Run: ./pyvor run examples/features.pv
+
+class Point:
+    x: int
+    y: int = 5
+
+    def dist2(self) -> int:
+        return self.x * self.x + self.y * self.y
+
+    def move(self, dx: int) -> void:
+        self.x = self.x + dx
+
+p = Point(3)
+print(p.x)
+print(p.y)
+print(p.dist2())
+p.move(4)
+print(p.x)
+print(p)
+
+d: dict[str, int] = {"a": 1, "b": 2}
+d["c"] = 3
+d.set("a", 10)
+print(d["a"])
+print(d.get("b"))
+print(d.contains("c"))
+print(len(d))
+print(d.keys())
+print(d.values())
+d.remove("b")
+print(len(d))
+
+xs = [x * x for x in range(5) if x % 2 == 0]
+print(xs)
+vals = [10, 20, 30, 40, 50]
+print(vals[1:4])
+print(vals[::-1])
+print("hello"[1:4])
+
+words = ["beta", "alpha"]
+words.append("gamma")
+print(words.pop())
+words.insert(0, "zero")
+print(words)
+print(words.count("alpha"))
+print(words.index("alpha"))
+
+def needs_io() -> void needs { io }:
+    print("declared")
+
+needs_io()
+assert_eq(1 + 1, 2)
+assert(2 < 3, "math broke")
+print("feat done")

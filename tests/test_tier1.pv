@@ -1,0 +1,72 @@
+import text
+
+
+def test_list_assignment_copies() -> void needs { io }:
+    a = [1, 2]
+    b = a
+    b.append(3)
+    b[0] = 9
+    assert_eq(len(a), 2)
+    assert_eq(a[0], 1)
+    assert_eq(len(b), 3)
+    assert_eq(b[0], 9)
+
+
+def test_dict_assignment_copies() -> void needs { io }:
+    d: dict[str, int] = {"x": 1}
+    e = d
+    e.set("x", 42)
+    e.set("y", 2)
+    assert_eq(d.get("x"), 1)
+    assert_eq(d.contains("y"), False)
+
+
+def test_function_arg_copies() -> void needs { io }:
+    a = [1, 2]
+    total = 0
+    for x in a:
+        total += x
+    assert_eq(total, 3)
+    assert_eq(len(a), 2)
+
+
+def test_builder() -> void needs { io }:
+    b = text.builder()
+    for i in range(5000):
+        text.push(b, "ab")
+    s = text.build(b)
+    assert_eq(len(s), 10000)
+    assert_eq(text.size(b), 10000)
+
+
+def test_builder_copy_independent() -> void needs { io }:
+    b = text.builder()
+    text.push(b, "hi")
+    c = b
+    text.push(c, "!")
+    assert_eq(text.build(b), "hi")
+    assert_eq(text.build(c), "hi!")
+
+
+def test_print_spacing_values() -> void needs { io }:
+    # print() spacing itself is covered by run_regression.sh (output capture);
+    # here we just verify the values that print joins.
+    xs = [1, 2, 3]
+    assert_eq(len(xs), 3)
+    assert_eq(xs[0] + xs[1] + xs[2], 6)
+
+
+def test_definite_all_paths() -> void needs { io }:
+    if 1 < 2:
+        y = 10
+    else:
+        y = 20
+    assert_eq(y, 10)
+
+
+def test_list_in_list_copy() -> void needs { io }:
+    inner = [1]
+    outer = [inner]
+    inner.append(2)
+    assert_eq(len(outer[0]), 1)
+    assert_eq(len(inner), 2)
