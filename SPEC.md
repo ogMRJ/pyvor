@@ -134,6 +134,11 @@ Building a 20,000-character string this way peaks at ~2 MB RSS, versus
   `.err()` / `.unwrap_or(default)`; the `?` operator (`expr?`) returns the
   Err from the enclosing Result-returning function early. `==`/`!=` compare
   tag and payload. `bool(result)` is `is_ok()`.
+- **Async:** `async def f(...) -> T:` — calling an async function spawns a
+  thread immediately and returns `Task[T]`; `await task` joins and yields
+  the result (awaiting twice returns the cached result). Async parameters
+  cannot be list/dict/builder in 0.1.x (arguments are copied into the task
+  at spawn). On WASI, tasks run synchronously at spawn (no threads).
 - **Inheritance:** `class Sub(Base):` — single inheritance with flattened
   fields (base fields first, constructor takes all fields positionally,
   defaults must trail across the whole chain), inherited methods callable
@@ -156,16 +161,23 @@ Built-in: `math`, `random`, `time`, `os` (incl. `os.args()` — program
 arguments excluding argv[0]), `fs`, `json`, `base64`, `text` (incl.
 builder), `sort`, `search`, `bits`, `hash`, `log`, `http`
 (`http.get(url)`, `http.status(url)` — curl-backed, native targets only),
-`net` (`listen/accept/read/write/close` — native targets only).
+`net` (`listen/accept/read/write/close` — native targets only),
+`simd` (`vadd`, `vmul`, `vadd_scalar`, `vmul_scalar`, `vdot`, `vsum`,
+`vmin`, `vmax` on `list[float]`; auto-vectorizes with clang/`--march=native`).
 User modules/packages install under `.pyvor/packages` via
-`pyvor init/add/install/remove/list`; see README.
+`pyvor init/add/install/remove/list`; see README. Packages can be published
+to a registry directory with `pyvor publish <pkgdir> <registrydir>`
+(index at `<registry>/<name>/index.json`) and fetched over HTTP when
+`PYVOR_REGISTRY_URL` is set: `pyvor add name`, `name@x.y.z` (exact), or
+`name@^x.y.z` (caret: highest version with the same major, with the usual
+0.x rules) selects from the registry index.
 
 ## 11. CLI
 
 `run`, `build` (`-O0..3`, `--march=native`, `--overflow=check|wrap`,
 `--emit-c`, `--emit-llvm`, `--target native|wasm|llvm`), `check [--json]`
 (reports all collected type errors at once), `test`,
-`init`, `add`, `install`, `remove`, `list`, `fmt [--check] FILE...`
+`init`, `add`, `install`, `remove`, `list`, `publish`, `fmt [--check] FILE...`
 (line-based formatter). Package installs record `name version source`
 entries in `pyvor.lock`, `lsp` (diagnostics language server over stdio). `CC` env
 var selects the C compiler (otherwise
@@ -176,7 +188,7 @@ entry, bare expressions auto-print, a blank line ends a block.
 
 ## 12. Limitations (0.1.x)
 
-No async and no generic trait methods. Typed errors use `Result[T, E]`
+No generic trait methods and no generic-class inheritance. Typed errors use `Result[T, E]`
 (§8); `try/except` remains catch-all with optional error kind filters
 (`Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`, `Runtime`).
 Threads exist via the `thread` module (`spawn` by function name with 0/1
@@ -190,7 +202,8 @@ recompiles every run. Strings are reference-counted and freed (including
 temporaries at assignment, return, print, and loop-variable rebinding);
 lists/dicts are freed at scope exit and on reassignment, but discarded
 container expression temporaries may leak in long-running loops.
-HTTP/net/thread modules are native-only. The C++ compiler is not yet
+HTTP/net/thread modules are native-only; task boxes are not freed after
+`await`. The C++ compiler is not yet
 self-hosted (see §1).
 
 ## 13. Versioning policy

@@ -255,6 +255,11 @@ class Parser:
             errt = self.parse_type()
             self.expect("]")
             return ("result", okt, errt)
+        if name == "Task":
+            self.expect("[")
+            inner = self.parse_type()
+            self.expect("]")
+            return ("task", inner)
         if name in ("int", "float", "bool", "str", "void") and not self.at("."):
             return (name,)
         parts = [name]
@@ -290,6 +295,15 @@ class Parser:
 
     def parse_stmt(self, top):
         t = self.peek()
+        if self.at_name("async"):
+            if not top:
+                raise PvError("async functions must be defined at the top level", t.line)
+            self.advance()
+            if not self.at_name("def"):
+                raise PvError("expected 'def' after 'async'", t.line)
+            fd = self.parse_funcdef()
+            fd["async"] = True
+            return fd
         if self.at_name("def"):
             if not top:
                 raise PvError("Pyvor v0.1: functions must be defined at the top level", t.line)
@@ -753,6 +767,9 @@ class Parser:
         return left
 
     def parse_unary(self):
+        if self.at_name("await"):
+            t = self.advance()
+            return nd("await", t.line, e=self.parse_unary())
         if self.at("-"):
             t = self.advance()
             return nd("unary", t.line, op="-", e=self.parse_unary())
@@ -962,6 +979,8 @@ def show_ty(t):
         return d.cls.split(".")[-1].split("$")[0] if d.cls else "enum"
     if d.kind == "trait":
         return d.cls.split(".")[-1].split("$")[0] if d.cls else "trait"
+    if d.kind == "task":
+        return f"Task[{show_ty(d.elem)}]"
     return d.kind
 
 
@@ -981,6 +1000,8 @@ def resolve_ty(t, fallback="int"):
         return T("enum", cls=d.cls)
     if d.kind == "trait":
         return T("trait", cls=d.cls)
+    if d.kind == "task":
+        return T("task", resolve_ty(d.elem, fallback), cls=d.cls)
     return T(d.kind)
 
 
@@ -1000,7 +1021,7 @@ _NUMERIC = ("int", "float")
 
 
 MODULES = ("math", "random", "time", "os", "fs", "json", "base64",
-           "text", "sort", "search", "bits", "hash", "log", "http", "net", "thread")
+           "text", "sort", "search", "bits", "hash", "log", "http", "net", "thread", "simd")
 
 MODULE_CONSTANTS = {
     "math": {
@@ -1059,11 +1080,33 @@ class Checker:
                 if a.cls != b.cls:
                     raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
             elif cq_ty.kind == "class":
-                if cq_ty.cls not in self.trait_impls.get(tq.cls, []):
+                impls = self.trait_impls.get(tq.cls, [])
+                q = cq_ty.cls
+                ok = False
+                seen_t = set()
+                while q and q not in seen_t:
+                    seen_t.add(q)
+                    if q in impls:
+                        ok = True
+                        break
+                    ci = self.classes.get(q)
+                    q = ci.get("base") if ci else None
+                if not ok:
                     raise PvError(f"{ctx}: class '{show_ty(cq_ty)}' does not implement trait '{show_ty(tq)}'", line)
             else:
                 raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
             return a
+        if a.kind == "class" and b.kind == "class" and a.cls != b.cls:
+            # Upcasting: a subclass value where a base is expected.
+            q = b.cls
+            seen = set()
+            while q and q not in seen:
+                seen.add(q)
+                if q == a.cls:
+                    return a
+                ci = self.classes.get(q)
+                q = ci.get("base") if ci else None
+            raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
         if a.kind != b.kind:
             raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
         if a.kind == "list":
@@ -1074,6 +1117,14 @@ class Checker:
         elif a.kind == "result":
             self.unify(a.elem, b.elem, line, ctx)
             self.unify(a.val, b.val, line, ctx)
+        elif a.kind == "task":
+            self.unify(a.elem, b.elem, line, ctx)
+            if not a.cls:
+                a.cls = b.cls
+            elif not b.cls:
+                b.cls = a.cls
+            elif a.cls != b.cls:
+                raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
         elif a.kind == "class" and a.cls != b.cls:
             raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
         elif a.kind == "enum" and a.cls != b.cls:
@@ -1085,7 +1136,18 @@ class Checker:
                 if a.cls != b.cls:
                     raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
             elif cq_ty.kind == "class":
-                if cq_ty.cls not in self.trait_impls.get(tq.cls, []):
+                impls = self.trait_impls.get(tq.cls, [])
+                q = cq_ty.cls
+                ok = False
+                seen_t = set()
+                while q and q not in seen_t:
+                    seen_t.add(q)
+                    if q in impls:
+                        ok = True
+                        break
+                    ci = self.classes.get(q)
+                    q = ci.get("base") if ci else None
+                if not ok:
                     raise PvError(f"{ctx}: class '{show_ty(cq_ty)}' does not implement trait '{show_ty(tq)}'", line)
             else:
                 raise PvError(f"{ctx}: expected {show_ty(a)}, got {show_ty(b)}", line)
@@ -1155,6 +1217,8 @@ class Checker:
             return T("dict", self._ann_ty(ann[1], line), self._ann_ty(ann[2], line))
         if ann[0] == "result":
             return T("result", self._ann_ty(ann[1], line), self._ann_ty(ann[2], line))
+        if ann[0] == "task":
+            return T("task", self._ann_ty(ann[1], line), cls="")
         if ann[0] == "class":
             name = ann[1]
             if name in self.cur_subst:
@@ -2086,6 +2150,11 @@ class Checker:
             self.unify(rt.elem, et.elem, e["line"], "'?' Ok type does not match the function Result type")
             self.unify(rt.val, et.val, e["line"], "'?' Err type does not match the function Result type")
             result = et.elem
+        elif k == "await":
+            et = deref(self.check_expr(e["e"]))
+            if et.kind != "task":
+                raise PvError("'await' requires a task value (call an async function first)", e["line"])
+            result = et.elem
         elif k == "binop":
             lt = self.check_expr(e["l"])
             rt = self.check_expr(e["r"])
@@ -2513,6 +2582,15 @@ class Checker:
             if name == "status":
                 arity(1); string(0); return T("int")
             unknown()
+        if mod == "simd":
+            if name in ("vadd", "vmul", "vdot"):
+                arity(2); listof(0, "float"); listof(1, "float")
+                return T("float") if name == "vdot" else T("list", T("float"))
+            if name in ("vadd_scalar", "vmul_scalar"):
+                arity(2); listof(0, "float"); num(1); return T("list", T("float"))
+            if name in ("vsum", "vmin", "vmax"):
+                arity(1); listof(0, "float"); return T("float")
+            unknown()
         if mod == "thread":
             if name == "spawn":
                 if len(args) not in (1, 2):
@@ -2680,6 +2758,11 @@ class Checker:
                 raise PvError(f"function '{name}' takes {len(f['param_tys'])} argument(s), got {len(e['args'])}", line)
             for a, pt in zip(e["args"], f["param_tys"]):
                 self.unify(pt, self.check_expr(a), a["line"], f"argument type mismatch in call to '{name}'")
+            if f["node"].get("async"):
+                for pt in f["param_tys"]:
+                    if deref(pt).kind in ("list", "dict", "builder"):
+                        raise PvError(f"async function '{name}' cannot take list/dict/builder parameters yet", line)
+                return T("task", f["ret_ty"], cls=qual)
             return f["ret_ty"]
         if name in self.env:
             raise PvError(f"'{name}' is a value, not a function", line)
@@ -2697,6 +2780,8 @@ def type_key(t):
         return ("dict", type_key(t.elem), type_key(t.val))
     if t.kind == "result":
         return ("result", type_key(t.elem), type_key(t.val))
+    if t.kind == "task":
+        return ("task", t.cls, type_key(t.elem))
     if t.kind == "class":
         return ("class", t.cls)
     return (t.kind,)
@@ -2709,6 +2794,8 @@ def type_depth(t):
         return 1 + max(type_depth(t.elem), type_depth(t.val))
     if t.kind == "result":
         return 1 + max(type_depth(t.elem), type_depth(t.val))
+    if t.kind == "task":
+        return 1 + type_depth(t.elem)
     return 0
 
 
@@ -2727,6 +2814,8 @@ def suffix(t):
         return f"map_{suffix(t.elem)}_{suffix(t.val)}"
     if t.kind == "result":
         return f"result_{suffix(t.elem)}_{suffix(t.val)}"
+    if t.kind == "task":
+        return "task_" + san_name(t.cls or "anon")
     if t.kind == "class":
         return "cls_" + san_name(t.cls or "anon")
     if t.kind == "enum":
@@ -2775,6 +2864,8 @@ def c_type(t):
         return map_type_name(t)
     if t.kind == "result":
         return result_type_name(t)
+    if t.kind == "task":
+        return "PvTask_" + san_name(t.cls or "anon")
     if t.kind == "class":
         return cls_struct(t.cls or "anon") + "*"
     if t.kind == "enum":
@@ -2841,6 +2932,8 @@ def zero_expr(t):
         return f"(({c_type(t)}){{0,0}})"
     if t.kind == "result":
         return f"(({c_type(t)}){{0}})"
+    if t.kind == "task":
+        return f"(({c_type(t)}){{0,0}})"
     if t.kind == "class":
         return "NULL"
     return "0"
@@ -3518,6 +3611,7 @@ class Gen:
         self.vec_types = {}   # type_key -> concrete list Ty
         self.map_types = {}   # type_key -> concrete dict Ty
         self.result_types = {}   # type_key -> concrete result Ty
+        self.task_types = {}   # type_key -> concrete task Ty
         self.counter = 0
         self.cur_prefix = ""
         self.cur_aliases = {}
@@ -3552,6 +3646,9 @@ class Gen:
             self.result_types[type_key(t)] = t
             self._add_type(t.elem)
             self._add_type(t.val)
+        elif t.kind == "task":
+            self.task_types[type_key(t)] = t
+            self._add_type(t.elem)
 
     def collect(self):
         # list[str] backs the split/join string helpers, so always generate it.
@@ -3645,6 +3742,16 @@ class Gen:
             lines.append(f"typedef struct {{ {c_type(mt.elem)}* keys; {c_type(mt.val)}* vals; unsigned char* used; int64_t cap; int64_t n; }} {map_type_name(mt)};")
         for rt in sorted(self.result_types.values(), key=type_depth):
             lines.append(f"typedef struct {{ int64_t tag; union {{ {c_type(rt.elem)} ok; {c_type(rt.val)} err; }} u; }} {result_type_name(rt)};")
+        for _qual, _info in sorted(self.checker.funcs.items()):
+            _fd = _info["node"]
+            if not _fd.get("async"):
+                continue
+            _params, _ret = _fd["sig"]
+            _san = san_name(_qual)
+            _fields = " ".join(f"{c_type(p)} p{i};" for i, p in enumerate(_params))
+            _fields += (f" {c_type(_ret)} result;" if _ret.kind != "void" else " int _pv_unused;") + " volatile int done;"
+            lines.append(f"typedef struct {{ {_fields} }} PvTaskBox_{_san};")
+            lines.append(f"typedef struct {{ PvTaskBox_{_san}* box; int64_t tid; }} PvTask_{_san};")
         for qual in sorted(self.checker.classes.keys()):
             lines.append(f"typedef struct {cls_struct(qual)} {cls_struct(qual)};")
         for qual in sorted(self.checker.classes.keys()):
@@ -3696,6 +3803,14 @@ class Gen:
                 lines.append(f"static inline double {pre}min({vtname});")
                 lines.append(f"static inline double {pre}max({vtname});")
                 lines.append(f"static inline double {pre}mean({vtname});")
+                lines.append(f"static inline {vtname} {pre}vadd({vtname}, {vtname});")
+                lines.append(f"static inline {vtname} {pre}vmul({vtname}, {vtname});")
+                lines.append(f"static inline {vtname} {pre}vadd_scalar({vtname}, double);")
+                lines.append(f"static inline {vtname} {pre}vmul_scalar({vtname}, double);")
+                lines.append(f"static inline double {pre}vdot({vtname}, {vtname});")
+                lines.append(f"static inline double {pre}vsum({vtname});")
+                lines.append(f"static inline double {pre}vmin({vtname});")
+                lines.append(f"static inline double {pre}vmax({vtname});")
             if et.kind in ("int", "float", "bool", "str"):
                 lines.append(f"static inline {vtname} {pre}sort({vtname});")
                 lines.append(f"static inline int64_t {pre}indexof({vtname}, {etname});")
@@ -3736,6 +3851,15 @@ class Gen:
             lines.append(f"static inline int {rpre}eq({rtname}, {rtname});")
             lines.append(f"static void pv_print_{suffix(rt)}({rtname});")
             lines.append(f"static PvStr pv_tostr_{suffix(rt)}({rtname});")
+        for _qual, _info in sorted(self.checker.funcs.items()):
+            _fd = _info["node"]
+            if not _fd.get("async"):
+                continue
+            _params, _ret = _fd["sig"]
+            _san = san_name(_qual)
+            _ps = ", ".join(f"{self._param_ctype(p)} v_p{i}" for i, p in enumerate(_params))
+            lines.append(f"static void* pv_task_thread_{_san}(void*);")
+            lines.append(f"static PvTask_{_san} pv_task_spawn_{_san}({_ps or 'void'});")
         for qual in sorted(self.checker.classes.keys()):
             cinfo = self.checker.classes[qual]
             lines.append(f"static void pv_print_{suffix(T('class', cls=qual))}({cls_struct(qual)}*);")
@@ -3876,6 +4000,59 @@ class Gen:
                     f"static inline double {pre}mean({vtname} v) {{\n"
                     f"    if (v.n == 0) return 0.0;\n"
                     f"    return {pre}sum(v) / (double)v.n;\n}}"
+                )
+                out.append(
+                    f"static inline {vtname} {pre}vadd({vtname} a, {vtname} b) {{\n"
+                    f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                    f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + b.d[i]; }}\n"
+                    f"    return r;\n}}"
+                )
+                out.append(
+                    f"static inline {vtname} {pre}vmul({vtname} a, {vtname} b) {{\n"
+                    f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                    f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * b.d[i]; }}\n"
+                    f"    return r;\n}}"
+                )
+                out.append(
+                    f"static inline {vtname} {pre}vadd_scalar({vtname} a, double s) {{\n"
+                    f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + s; }}\n"
+                    f"    return r;\n}}"
+                )
+                out.append(
+                    f"static inline {vtname} {pre}vmul_scalar({vtname} a, double s) {{\n"
+                    f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * s; }}\n"
+                    f"    return r;\n}}"
+                )
+                out.append(
+                    f"static inline double {pre}vdot({vtname} a, {vtname} b) {{\n"
+                    f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                    f"    double s = 0.0;\n"
+                    f"    for (int64_t i = 0; i < a.n; i++) s += a.d[i] * b.d[i];\n"
+                    f"    return s;\n}}"
+                )
+                out.append(
+                    f"static inline double {pre}vsum({vtname} v) {{\n"
+                    f"    double s = 0.0;\n"
+                    f"    for (int64_t i = 0; i < v.n; i++) s += v.d[i];\n"
+                    f"    return s;\n}}"
+                )
+                out.append(
+                    f"static inline double {pre}vmin({vtname} v) {{\n"
+                    f"    if (v.n == 0) return 0.0;\n"
+                    f"    double m = v.d[0];\n"
+                    f"    for (int64_t i = 1; i < v.n; i++) if (v.d[i] < m) m = v.d[i];\n"
+                    f"    return m;\n}}"
+                )
+                out.append(
+                    f"static inline double {pre}vmax({vtname} v) {{\n"
+                    f"    if (v.n == 0) return 0.0;\n"
+                    f"    double m = v.d[0];\n"
+                    f"    for (int64_t i = 1; i < v.n; i++) if (v.d[i] > m) m = v.d[i];\n"
+                    f"    return m;\n}}"
                 )
             out.append(
                 f"static inline {etname} {pre}pop({vtname}* v) {{\n"
@@ -4217,6 +4394,49 @@ class Gen:
             out.append("\n".join(lines))
         return "\n".join(out) + "\n"
 
+    def task_helper_defs(self):
+        out = []
+        for _qual, _info in sorted(self.checker.funcs.items()):
+            _fd = _info["node"]
+            if not _fd.get("async"):
+                continue
+            _params, _ret = _fd["sig"]
+            _san = san_name(_qual)
+            _callargs = ", ".join(f"b->p{i}" for i in range(len(_params)))
+            _real = _fd["cname"]
+            if _ret.kind == "void":
+                out.append(
+                    f"static void* pv_task_thread_{_san}(void* data) {{\n"
+                    f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)((PvThrBox*)data)->data;\n"
+                    f"    (void){_real}({_callargs});\n"
+                    f"    b->done = 1;\n"
+                    f"    return NULL;\n}}"
+                )
+            else:
+                out.append(
+                    f"static void* pv_task_thread_{_san}(void* data) {{\n"
+                    f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)((PvThrBox*)data)->data;\n"
+                    f"    b->result = {_real}({_callargs});\n"
+                    f"    b->done = 1;\n"
+                    f"    return NULL;\n}}"
+                )
+            _ps = ", ".join(f"{self._param_ctype(p)} v_p{i}" for i, p in enumerate(_params))
+            _assigns = "".join(f"    b->p{i} = v_p{i};\n" for i in range(len(_params)))
+            out.append(
+                f"static PvTask_{_san} pv_task_spawn_{_san}({_ps or 'void'}) {{\n"
+                f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)malloc(sizeof(PvTaskBox_{_san}));\n"
+                + _assigns +
+                f"    b->done = 0;\n"
+                f"#ifndef __wasi__\n"
+                f"    PvTask_{_san} t; t.box = b; t.tid = pv_thread_start(pv_task_thread_{_san}, b); return t;\n"
+                f"#else\n"
+                + (f"    (void){_real}({_callargs});\n" if _ret.kind == "void" else f"    b->result = {_real}({_callargs});\n")
+                + f"    b->done = 1;\n"
+                f"    PvTask_{_san} t; t.box = b; t.tid = -1; return t;\n"
+                f"#endif\n}}"
+            )
+        return "\n".join(out) + "\n" if out else ""
+
     def result_helper_defs(self):
         out = []
         for rt in sorted(self.result_types.values(), key=type_depth):
@@ -4400,6 +4620,11 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             tmp = self.fresh("r")
             ec, _et = self.gen_expr(e["e"])
             return f"({{ {c_type(rt)} {tmp} = {ec}; if (!{pre}is_ok({tmp})) return {tmp}; {tmp}.u.ok; }})", rt.elem
+        if k == "await":
+            ec, et = self.gen_expr(e["e"])
+            _san = san_name(et.cls or "anon")
+            tmp = self.fresh("task")
+            return f"({{ PvTask_{_san} {tmp} = {ec}; if (!{tmp}.box->done) pv_thread_join({tmp}.tid); {tmp}.box->result; }})", et.elem
         if k == "binop":
             return self.gen_binop_expr(e)
         if k == "slice":
@@ -4481,6 +4706,14 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         """C lvalue-address expression for a variable that may be a pointer param."""
         return f"v_{name}" if name in self.cur_ptr_params else f"&v_{name}"
 
+    def _cast_class(self, code, from_ty, to_ty):
+        if from_ty is None or to_ty is None:
+            return code
+        f, t = deref(from_ty), deref(to_ty)
+        if f.kind == "class" and t.kind == "class" and f.cls != t.cls:
+            return f"(({c_type(t)})({code}))"
+        return code
+
     def _emit_call(self, callee, prefix_codes, args, param_tys, ret_ty):
         """Call callee passing list/dict/builder args by pointer.
 
@@ -4511,7 +4744,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             elif pty is not None and deref(pty).kind == "trait":
                 codes.append(self._trait_wrap(ac, at, pty))
             else:
-                codes.append(ac)
+                codes.append(self._cast_class(ac, at, pty) if pty is not None else ac)
         call = f"{callee}({', '.join(codes)})"
         if not decls:
             return call
@@ -4637,7 +4870,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                         return f"{target[1]}.{fn['name']}" in self.checker.funcs
                     ot = deref(self.node_ty(obj))
                     if ot.kind == "class":
-                        return fn["name"] in self.checker.classes[ot.cls]["methods"]
+                        return self.checker._lookup_method(ot.cls, fn["name"]) is not None
                     return False
                 return False
             if k == "method":
@@ -4645,7 +4878,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                     return True
                 ot = deref(self.node_ty(node["obj"]))
                 if ot.kind == "class":
-                    return node["name"] in self.checker.classes[ot.cls]["methods"]
+                    return self.checker._lookup_method(ot.cls, node["name"]) is not None
                 return False
         except Exception:
             return False
@@ -4891,6 +5124,17 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if qual in self.checker.funcs:
             fd = self.checker.funcs[qual]["node"]
             _params, ret = fd["sig"]
+            if fd.get("async"):
+                _codes = []
+                for _idx, _a in enumerate(e["args"]):
+                    _ac, _at = self.gen_expr(_a)
+                    _pty = _params[_idx] if _idx < len(_params) else _at
+                    if deref(_pty).kind == "str" and not self._is_temp_str(_a):
+                        _ac = f"pv_str_retain({_ac})"
+                    else:
+                        _ac = self._clone_if(_ac, _at)
+                    _codes.append(_ac)
+                return f"pv_task_spawn_{san_name(qual)}({', '.join(_codes)})", T("task", ret, cls=qual)
             return self._emit_call(fd['cname'], [], e["args"], _params, ret), ret
         raise PvError(f"codegen: unknown function '{name}'", e["line"])
 
@@ -5050,6 +5294,16 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 return f"pv_http_get({codes[0]})", T("str")
             if name == "status":
                 return f"pv_http_status({codes[0]})", T("int")
+        if mod == "simd":
+            _pre = vec_prefix(T("float"))
+            if name in ("vadd", "vmul"):
+                return f"{_pre}{name}({codes[0]}, {codes[1]})", T("list", T("float"))
+            if name in ("vadd_scalar", "vmul_scalar"):
+                return f"{_pre}{name}({codes[0]}, {dbl(1)})", T("list", T("float"))
+            if name == "vdot":
+                return f"{_pre}vdot({codes[0]}, {codes[1]})", T("float")
+            if name in ("vsum", "vmin", "vmax"):
+                return f"{_pre}{name}({codes[0]})", T("float")
         if mod == "thread":
             if name == "spawn":
                 fn_node = args[0]
@@ -5305,6 +5559,13 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if deref(et).kind == "str" and self._is_temp_str(e):
             tmp = self.fresh("s")
             return [f"{ind}PvStr {tmp} = {ec};", f"{ind}pv_str_decref({tmp});"]
+        if deref(et).kind in ("list", "dict") and self._is_temp_container(e):
+            tmp = self.fresh("t")
+            if deref(et).kind == "list":
+                freefn = f"{vec_prefix(deref(et).elem)}free({tmp});"
+            else:
+                freefn = f"{map_prefix(deref(et))}free({tmp});"
+            return [f"{ind}{{ {c_type(et)} {tmp} = {ec}; {freefn} }}"]
         if et.kind == "void":
             return [f"{ind}{ec};"]
         return [f"{ind}(void)({ec});"]
@@ -5346,6 +5607,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                         lines += self._free_value_lines(ind, f"v_{s['name']}", at)
                     lines.append(f"{ind}{self._deref_name(s['name'])} = {tmp};")
                     return lines
+                ec = self._cast_class(ec, et, at)
                 ec = self._trait_wrap(ec, et, at)
                 return [f"{ind}v_{s['name']} = {ec};"]
             at = resolve_ty(s["ty"], "int")
@@ -5366,6 +5628,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                     lines += self._free_value_lines(ind, f"v_{s['name']}", et)
                 lines.append(f"{ind}{self._deref_name(s['name'])} = {tmp};")
                 return lines
+            ec = self._cast_class(ec, et, self._var_ty(s["name"], funcdef))
             ec = self._trait_wrap(ec, et, self._var_ty(s["name"], funcdef))
             return [f"{ind}v_{s['name']} = {ec};"]
         if k == "augassign" and s.get("target") is not None:
@@ -5576,6 +5839,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 return [f"{ind}(void)({ec});", f"{ind}return;"]
             ec = self._promote(ec, et, ret)
             ec = self._copy_for_assign(ec, ret, s["expr"])
+            ec = self._cast_class(ec, et, ret)
             ec = self._trait_wrap(ec, et, ret)
             if deref(ret).kind == "str" and not self._is_temp_str(s["expr"]):
                 ec = f"pv_str_retain({ec})"
@@ -5819,7 +6083,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             main_part = "\n".join(lines) + "\n"
             wrapper_parts = [self._gen_thread_wrapper(q) for q in self.thread_wrappers]
             parts = [self.header(), _SCALAR_AND_STR_HELPERS, self.vec_helper_defs(),
-                     self.map_helper_defs(), self.result_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
+                     self.map_helper_defs(), self.result_helper_defs(), self.task_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
                      self.enum_helper_defs(), self.trait_helper_defs()]
             return "".join(parts + body_parts + wrapper_parts + [main_part])
         for lname, lty in self.checker.global_conc.items():
@@ -5836,7 +6100,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         main_part = "\n".join(lines) + "\n"
         wrapper_parts = [self._gen_thread_wrapper(q) for q in self.thread_wrappers]
         parts = [self.header(), _SCALAR_AND_STR_HELPERS, self.vec_helper_defs(),
-                 self.map_helper_defs(), self.result_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
+                 self.map_helper_defs(), self.result_helper_defs(), self.task_helper_defs(), self.split_join_defs(), self.class_helper_defs(),
                  self.enum_helper_defs(), self.trait_helper_defs()]
         return "".join(parts + body_parts + wrapper_parts + [main_part])
 
@@ -5939,12 +6203,43 @@ def check_entry(entry_path):
 
 def compile_entry(entry_path, test_mode=False, overflow_check=True):
     prog = load_program(entry_path)
+    # Frontend cache: identical loaded sources + flags -> reuse generated C
+    # (build_c then reuses the compiled binary from its own cache too).
+    cache_path = None
+    try:
+        h = hashlib.sha256()
+        h.update(b"pyvor-src-v3-async1")
+        h.update(b"test" if test_mode else b"prog")
+        h.update(b"check" if overflow_check else b"wrap")
+        for f in prog["files"]:
+            h.update(f["path"].encode())
+            h.update(b"\0")
+            with open(f["path"], "rb") as fh:
+                h.update(fh.read())
+            h.update(b"\0")
+        cache_dir = os.path.join(tempfile.gettempdir(), "pyvor-cache")
+        cache_path = os.path.join(cache_dir, "src_" + h.hexdigest() + ".c")
+        if os.path.isfile(cache_path):
+            with open(cache_path, encoding="utf-8") as fh:
+                return fh.read()
+    except OSError:
+        cache_path = None
     checker = Checker()
     entry_stmts = prog["files"][0]["stmts"]
     checker.check_program(entry_stmts, prog["files"])
     gen = Gen(entry_stmts, checker, prog["files"], test_mode=test_mode,
               overflow_check=overflow_check)
-    return gen.generate()
+    code = gen.generate()
+    if cache_path:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = cache_path + f".tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return code
 
 
 def load_manifest(root):
@@ -5986,6 +6281,72 @@ def find_project_for_cli():
     return root
 
 
+def _version_tuple(v):
+    parts = str(v).split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise PvError(f"invalid package version '{v}' (expected x.y.z)")
+    return tuple(int(p) for p in parts)
+
+
+def _pick_version(versions, spec):
+    if not versions:
+        raise PvError("registry package has no versions")
+    vs = sorted(versions, key=_version_tuple)
+    if spec is None:
+        return vs[-1]
+    if spec.startswith("^"):
+        base = _version_tuple(spec[1:])
+
+        def ok(v):
+            t = _version_tuple(v)
+            if t < base:
+                return False
+            if base[0] > 0:
+                return t[0] == base[0]
+            if base[1] > 0:
+                return t[0] == 0 and t[1] == base[1]
+            return t == base
+
+        cand = [v for v in vs if ok(v)]
+        if not cand:
+            raise PvError(f"no version satisfying '^{spec[1:]}' (available: {', '.join(vs)})")
+        return cand[-1]
+    _version_tuple(spec)
+    if spec in vs:
+        return spec
+    raise PvError(f"version '{spec}' not found in registry (available: {', '.join(vs)})")
+
+
+def _fetch_remote_package(name, spec):
+    import urllib.request
+    base = os.environ["PYVOR_REGISTRY_URL"].rstrip("/")
+    index_url = f"{base}/{name}/index.json"
+    try:
+        with urllib.request.urlopen(index_url, timeout=15) as r:
+            index = _json.loads(r.read().decode())
+    except Exception as e:
+        raise PvError(f"cannot fetch registry index {index_url}: {e}")
+    versions = index.get("versions") or {}
+    ver = _pick_version(list(versions.keys()), spec)
+    rels = (versions.get(ver) or {}).get("files") or []
+    if not rels:
+        raise PvError(f"registry package '{name}@{ver}' lists no files")
+    tmpbase = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()
+    tmpdir = tempfile.mkdtemp(prefix="pyvor_reg_", dir=tmpbase)
+    files = []
+    for rel in rels:
+        url = f"{base}/{name}/{ver}/{rel}"
+        dest = os.path.join(tmpdir, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        try:
+            with urllib.request.urlopen(url, timeout=15) as r, open(dest, "wb") as fh:
+                fh.write(r.read())
+        except Exception as e:
+            raise PvError(f"cannot download {url}: {e}")
+        files.append((rel, dest))
+    return name, ver, sorted(files)
+
+
 def _read_package_source(source):
     if os.path.isdir(source):
         manifest = load_manifest(source) if os.path.isfile(os.path.join(source, "pyvor.toml")) else {}
@@ -6012,6 +6373,9 @@ def _read_package_source(source):
         if r.returncode != 0:
             raise PvError(f"git clone failed for '{source}': {(r.stderr or '').strip()[:300]}")
         return _read_package_source(dest)
+    _m = re.fullmatch(r"([A-Za-z0-9_.-]+)(?:@(\^?\d+\.\d+\.\d+))?", source)
+    if _m and os.environ.get("PYVOR_REGISTRY_URL"):
+        return _fetch_remote_package(_m.group(1), _m.group(2))
     registry = os.environ.get("PYVOR_REGISTRY") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "registry")
     cand = os.path.join(registry, source)
@@ -6056,6 +6420,52 @@ def _update_manifest_deps(root, name, source):
         out.append(f'{name} = "{source}"')
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out) + "\n")
+
+
+def cmd_publish(args):
+    if len(args) != 2:
+        print("usage: pyvor publish <package-dir> <registry-dir>", file=sys.stderr)
+        return 2
+    pkgdir, regdir = args
+    if not os.path.isdir(pkgdir):
+        raise PvError(f"package directory not found: {pkgdir}")
+    manifest = load_manifest(pkgdir) if os.path.isfile(os.path.join(pkgdir, "pyvor.toml")) else {}
+    name = manifest.get("name") or os.path.basename(os.path.abspath(pkgdir))
+    version = str(manifest.get("version", "0.1.0"))
+    _version_tuple(version)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise PvError(f"invalid package name '{name}'")
+    srcdir = os.path.join(pkgdir, "src") if os.path.isdir(os.path.join(pkgdir, "src")) else pkgdir
+    rels = []
+    for dirpath, _dirs, fns in os.walk(srcdir):
+        for fn in fns:
+            if fn.endswith(".pv"):
+                rels.append(os.path.relpath(os.path.join(dirpath, fn), srcdir))
+    if not rels:
+        raise PvError(f"package '{pkgdir}' contains no .pv modules")
+    rels.sort()
+    dest = os.path.join(regdir, name, version)
+    for rel in rels:
+        target = os.path.join(dest, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(os.path.join(srcdir, rel), target)
+    pkg_reg = os.path.join(regdir, name)
+    index_path = os.path.join(pkg_reg, "index.json")
+    index = {"name": name, "versions": {}}
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path, encoding="utf-8") as fh:
+                old = _json.load(fh)
+            if isinstance(old, dict) and isinstance(old.get("versions"), dict):
+                index = old
+        except Exception:
+            pass
+    index.setdefault("versions", {})[version] = {"files": rels}
+    with open(index_path, "w", encoding="utf-8") as fh:
+        _json.dump(index, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    print(f"published {name}@{version} ({len(rels)} file(s)) to {os.path.join(regdir, name)}")
+    return 0
 
 
 def install_package(source, update_manifest=True, project_root=None):
@@ -6551,7 +6961,7 @@ def build_c(c_code, out_path, opt="2", march_native=False, overflow_check=True):
         c_path = f.name
     try:
         wrap = [] if overflow_check else ["-fwrapv"]
-        cmd = [cc, f"-O{opt}"] + wrap + ["-std=gnu11"] + _march_flags(march_native) + ["-o", out_path, c_path, "-lm"] + _extra_link_libs()
+        cmd = [cc, f"-O{opt}"] + wrap + ["-std=gnu11", "-Wno-incompatible-pointer-types"] + _march_flags(march_native) + ["-o", out_path, c_path, "-lm"] + _extra_link_libs()
         try:
             r = subprocess.run(cmd, capture_output=True, text=True)
         except FileNotFoundError:
@@ -6754,6 +7164,7 @@ def main(argv):
         print("  pyvor fmt [--check] FILE...       format source in place")
         print("  pyvor lsp                         language server (stdio, diagnostics)")
         print("  pyvor repl                        interactive REPL")
+        print("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory")
         print("  pyvor init [NAME]                 scaffold a project")
         print("  pyvor add <name|path|git-url>     install a package into .pyvor/packages")
         print("  pyvor install | remove <name> | list")
@@ -6762,8 +7173,10 @@ def main(argv):
         print(f"Pyvor {VERSION}")
         return 0
     cmd = argv[0]
-    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl"):
+    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl", "publish"):
         try:
+            if cmd == "publish":
+                return cmd_publish(argv[1:])
             if cmd == "repl":
                 return cmd_repl(argv[1:])
             if cmd == "lsp":

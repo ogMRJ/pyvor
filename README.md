@@ -245,6 +245,7 @@ pyvor repl                             Interactive REPL (blank line ends a block
 pyvor init [NAME]                    Scaffold a project (pyvor.toml)
 pyvor add <name|path|git-url>        Install a package into .pyvor/packages
 pyvor install | remove <name> | list Install deps / remove / list packages
+pyvor publish <pkgdir> <regdir>        Publish a package to a registry directory (fetch remotely via PYVOR_REGISTRY_URL, name@^x.y.z supported)
 pyvor --help / --version               Show usage / version
 ```
 
@@ -295,10 +296,10 @@ and  or  not  import  class  needs
 
 - Functions cannot see top-level variables; pass values as parameters.
 - Strings are reference-counted and freed; lists/dicts are freed at scope exit and on reassignment, but discarded container temporaries may leak in long-running loops.
-- No async or debugger yet (threads exist via the `thread` module; single class inheritance exists with no upcasting to base-typed variables yet). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
+- Async tasks spawn threads (synchronous fallback on WASI) but there is no structured concurrency or debugger yet. Single class inheritance exists (with upcasting; no generic-class inheritance yet). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
 - WebAssembly output needs `emcc`, or `clang` + `wasi-libc` (+ wasm32 compiler-rt builtins); verified with clang 21 + wasi-libc on Linux, run via a WASI runtime (Node's `--experimental-wasi-unstable-preview1` works). The LLVM backend needs `clang`. Test-mode `setjmp` recovery is native-only (assert failures abort under WASI).
 - Dict iteration order is hash order — sort keys first if output must be deterministic.
-- Roadmap: full container-temporary freeing in loops, direct (non-C) LLVM emission and self-hosting, async, richer LSP/debugger, SIMD intrinsics.
+- Roadmap: full container-temporary freeing in nested expressions, direct (non-C) LLVM emission and self-hosting, structured concurrency, richer LSP/debugger.
 
 ---
 
