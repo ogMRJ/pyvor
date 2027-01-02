@@ -239,7 +239,7 @@ pyvor build <file.pv> --overflow=wrap  Wrap on integer overflow (default: check 
 pyvor build <file.pv> --target wasm    WebAssembly (WASI) via emcc or clang + wasi-libc
 pyvor build <file.pv> -O3              Optimization level 0-3
 pyvor check <file.pv> [--json]         Parse + type-check only (JSON diagnostics)
-pyvor fmt [--check] <file.pv>...       Format source in place (line-based)
+pyvor fmt [--check] <file.pv>...       Format source in place (AST-based; comments dropped)
 pyvor test [PATH...]                   Run tests/test_*.pv / *_test.pv files
 pyvor repl                             Interactive REPL (blank line ends a block)
 pyvor init [NAME]                    Scaffold a project (pyvor.toml)

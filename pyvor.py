@@ -6831,21 +6831,293 @@ def list_packages():
             print(f"{n}  (declared in pyvor.toml, not installed; run 'pyvor install')")
 
 
-def format_source(src):
-    """Line-based formatter: tabs to 4 spaces, strip trailing whitespace,
-    collapse 2+ blank lines to one, single trailing newline."""
+_FMT_PREC = {"or": 1, "and": 2, "==": 4, "!=": 4, "<": 4, "<=": 4, ">": 4, ">=": 4,
+             "+": 5, "-": 5, "*": 6, "/": 6, "//": 6, "%": 6}
+_FMT_DEF_KINDS = ("funcdef", "classdef", "enumdef", "traitdef", "impldef", "externdef")
+
+
+def _fmt_ann(ann):
+    if ann is None:
+        return None
+    k = ann[0]
+    if k == "list":
+        return f"list[{_fmt_ann(ann[1])}]"
+    if k == "dict":
+        return f"dict[{_fmt_ann(ann[1])}, {_fmt_ann(ann[2])}]"
+    if k == "result":
+        return f"Result[{_fmt_ann(ann[1])}, {_fmt_ann(ann[2])}]"
+    if k == "task":
+        return f"Task[{_fmt_ann(ann[1])}]"
+    if k == "generic":
+        return ".".join(ann[1]) + "[" + ", ".join(_fmt_ann(a) for a in ann[2]) + "]"
+    if k == "qclass":
+        return ".".join(ann[1])
+    if k == "class":
+        return ann[1]
+    return k
+
+
+def _fmt_str(s):
     out = []
-    blank_run = 0
-    for raw in src.splitlines():
-        line = raw.expandtabs(4).rstrip()
-        if line.strip() == "":
-            blank_run += 1
-            if blank_run > 1:
-                continue
-            out.append("")
+    for ch in s:
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
         else:
-            blank_run = 0
-            out.append(line)
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _fmt_float(v):
+    import math as _math
+    if _math.isinf(v):
+        return "1e999" if v > 0 else "-1e999"
+    if _math.isnan(v):
+        return "1e999"
+    r = repr(v)
+    if "e" in r or "E" in r:
+        return r
+    if "." not in r:
+        r += ".0"
+    return r
+
+
+def _fmt_expr(e, min_prec=0):
+    k = e["k"]
+    if k == "int":
+        return str(e["val"])
+    if k == "float":
+        return _fmt_float(e["val"])
+    if k == "bool":
+        return "True" if e["val"] else "False"
+    if k == "str":
+        return _fmt_str(e["val"])
+    if k == "name":
+        return e["id"]
+    if k == "fstr":
+        parts = []
+        for p in e["parts"]:
+            if isinstance(p, str):
+                parts.append(_fmt_str(p)[1:-1])
+            else:
+                parts.append("{" + _fmt_expr(p) + "}")
+        return 'f"' + "".join(parts) + '"'
+    if k == "list":
+        return "[" + ", ".join(_fmt_expr(x) for x in e["elems"]) + "]"
+    if k == "dictlit":
+        return "{" + ", ".join(_fmt_expr(kk) + ": " + _fmt_expr(vv) for kk, vv in e["pairs"]) + "}"
+    if k == "compr":
+        s = "[" + _fmt_expr(e["expr"]) + " for " + e["var"] + " in " + _fmt_expr(e["it"])
+        if e.get("cond") is not None:
+            s += " if " + _fmt_expr(e["cond"])
+        return s + "]"
+    if k == "index":
+        return _fmt_expr(e["obj"], 8) + "[" + _fmt_expr(e["idx"]) + "]"
+    if k == "slice":
+        def bound(nm):
+            v = e.get(nm)
+            return _fmt_expr(v) if v is not None else ""
+        s = _fmt_expr(e["obj"], 8) + "[" + bound("start") + ":" + bound("stop")
+        if e.get("step") is not None:
+            s += ":" + bound("step")
+        return s + "]"
+    if k == "attr":
+        return _fmt_expr(e["obj"], 8) + "." + e["name"]
+    if k == "call":
+        return _fmt_expr(e["fn"], 8) + "(" + ", ".join(_fmt_expr(a) for a in e["args"]) + ")"
+    if k == "method":
+        return _fmt_expr(e["obj"], 8) + "." + e["name"] + "(" + ", ".join(_fmt_expr(a) for a in e["args"]) + ")"
+    if k == "await":
+        return "await " + _fmt_expr(e["e"], 8)
+    if k == "tryop":
+        return _fmt_expr(e["e"], 8) + "?"
+    if k == "unary":
+        if e["op"] == "not":
+            s = "not " + _fmt_expr(e["e"], 3)
+            return f"({s})" if min_prec > 3 else s
+        s = "-" + _fmt_expr(e["e"], 7)
+        return f"({s})" if min_prec > 7 else s
+    if k == "binop":
+        p = _FMT_PREC[e["op"]]
+        s = _fmt_expr(e["l"], p) + " " + e["op"] + " " + _fmt_expr(e["r"], p + 1)
+        return f"({s})" if p < min_prec else s
+    raise PvError(f"fmt: unsupported expression '{k}'", e.get("line", 0))
+
+
+def _fmt_pattern(pat):
+    kind, parts, bindings = pat
+    if kind == "wild":
+        return "_"
+    s = ".".join(parts)
+    if bindings:
+        s += "(" + ", ".join(bindings) + ")"
+    return s
+
+
+def _fmt_params(params):
+    parts = []
+    for (name, ann, _line) in params:
+        parts.append(name + (": " + _fmt_ann(ann) if ann else ""))
+    return ", ".join(parts)
+
+
+def _fmt_suite(body, ind):
+    if not body:
+        return [ind + "pass"]
+    lines = []
+    for st in body:
+        lines.extend(_fmt_stmt(st, ind))
+    return lines
+
+
+def _fmt_funcdef(s, ind, prefix=""):
+    tps = s.get("tparams") or []
+    head = f"{prefix}def {s['name']}"
+    if tps:
+        head += "<" + ", ".join(tps) + ">"
+    head += "(" + _fmt_params(s["params"]) + ")"
+    if s.get("retann"):
+        head += " -> " + _fmt_ann(s["retann"])
+    if s.get("needs"):
+        head += " needs { " + ", ".join(s["needs"]) + " }"
+    head += ":"
+    return [ind + head] + _fmt_suite(s["body"], ind + "    ")
+
+
+def _fmt_stmt(s, ind):
+    k = s["k"]
+    if k == "import":
+        line = ind + "import " + s["name"]
+        if s.get("alias"):
+            line += " as " + s["alias"]
+        return [line]
+    if k == "annassign":
+        line = ind + s["name"] + ": " + _fmt_ann(s["ann"])
+        if s["expr"] is not None:
+            line += " = " + _fmt_expr(s["expr"])
+        return [line]
+    if k == "assign":
+        return [ind + s["name"] + " = " + _fmt_expr(s["expr"])]
+    if k == "augassign":
+        tgt = s.get("target")
+        tstr = _fmt_expr(tgt) if tgt is not None else s["name"]
+        return [ind + tstr + " " + s["op"] + "= " + _fmt_expr(s["expr"])]
+    if k == "attrassign":
+        return [ind + _fmt_expr(s["obj"]) + "." + s["name"] + " = " + _fmt_expr(s["expr"])]
+    if k == "indexassign":
+        return [ind + _fmt_expr(s["obj"]) + "[" + _fmt_expr(s["idx"]) + "] = " + _fmt_expr(s["expr"])]
+    if k == "exprstmt":
+        return [ind + _fmt_expr(s["expr"])]
+    if k == "if":
+        lines = []
+        for idx, (cond, body) in enumerate(s["cases"]):
+            kw = "if" if idx == 0 else "elif"
+            lines.append(f"{ind}{kw} {_fmt_expr(cond)}:")
+            lines.extend(_fmt_suite(body, ind + "    "))
+        if s["orelse"]:
+            lines.append(f"{ind}else:")
+            lines.extend(_fmt_suite(s["orelse"], ind + "    "))
+        return lines
+    if k == "while":
+        return [f"{ind}while {_fmt_expr(s['cond'])}:"] + _fmt_suite(s["body"], ind + "    ")
+    if k == "for":
+        return [f"{ind}for {s['var']} in {_fmt_expr(s['it'])}:"] + _fmt_suite(s["body"], ind + "    ")
+    if k == "scope":
+        return [f"{ind}scope:"] + _fmt_suite(s["body"], ind + "    ")
+    if k == "try":
+        lines = [f"{ind}try:"]
+        lines.extend(_fmt_suite(s["body"], ind + "    "))
+        for (kind, var, body, _ln) in s["handlers"]:
+            h = ind + "except"
+            if kind:
+                h += " " + kind
+            if var:
+                h += " as " + var if kind else " as " + var
+            lines.append(h + ":")
+            lines.extend(_fmt_suite(body, ind + "    "))
+        return lines
+    if k == "match":
+        lines = [f"{ind}match {_fmt_expr(s['expr'])}:"]
+        for (pat, body) in s["cases"]:
+            lines.append(f"{ind}    case {_fmt_pattern(pat)}:")
+            lines.extend(_fmt_suite(body, ind + "        "))
+        return lines
+    if k == "return":
+        return [ind + "return" + ((" " + _fmt_expr(s["expr"])) if s["expr"] is not None else "")]
+    if k in ("break", "continue", "pass"):
+        return [ind + k]
+    if k == "funcdef":
+        return _fmt_funcdef(s, ind, "async " if s.get("async") else "")
+    if k == "externdef":
+        head = f"{ind}extern fn {s['name']}({_fmt_params(s['params'])})"
+        if s.get("retann"):
+            head += " -> " + _fmt_ann(s["retann"])
+        if s.get("symbol") and s["symbol"] != s["name"]:
+            head += " = " + _fmt_str(s["symbol"])
+        return [head]
+    if k == "classdef":
+        head = f"{ind}class {s['name']}"
+        if s.get("tparams"):
+            head += "<" + ", ".join(s["tparams"]) + ">"
+        if s.get("base"):
+            head += "(" + ".".join(s["base"])
+            if s.get("base_targs"):
+                head += "[" + ", ".join(_fmt_ann(a) for a in s["base_targs"]) + "]"
+            head += ")"
+        head += ":"
+        lines = [head]
+        for item in s["body"]:
+            lines.extend(_fmt_stmt(item, ind + "    "))
+        return lines
+    if k == "enumdef":
+        lines = [f"{ind}enum {s['name']}:"]
+        for (vname, fields, _vl) in s["variants"]:
+            if fields:
+                lines.append(f"{ind}    {vname}:")
+                for (fn, fann, _fl) in fields:
+                    lines.append(f"{ind}        {fn}: {_fmt_ann(fann)}")
+            else:
+                lines.append(f"{ind}    {vname}")
+        return lines
+    if k == "traitdef":
+        lines = [f"{ind}trait {s['name']}:"]
+        for msig in s["methods"]:
+            head = f"{ind}    def {msig['name']}"
+            if msig.get("tparams"):
+                head += "<" + ", ".join(msig["tparams"]) + ">"
+            head += "(" + _fmt_params(msig["params"]) + ")"
+            if msig.get("retann"):
+                head += " -> " + _fmt_ann(msig["retann"])
+            lines.append(head)
+        return lines
+    if k == "impldef":
+        lines = [f"{ind}impl {s['trait']} for {s['cls']}:"]
+        for m in s["body"]:
+            lines.extend(_fmt_stmt(m, ind + "    "))
+        return lines
+    raise PvError(f"fmt: unsupported statement '{k}'", s.get("line", 0))
+
+
+def format_source(src):
+    """AST-based formatter: parse and re-print in canonical form.
+    Comments are dropped; casing/spacing/blank lines are normalized."""
+    stmts = parse_source(src)
+    out = []
+    prev_def = False
+    for s in stmts:
+        block = _fmt_stmt(s, "")
+        is_def = s["k"] in _FMT_DEF_KINDS
+        if out and (prev_def or is_def):
+            out.append("")
+        out.extend(block)
+        prev_def = is_def
     while out and out[-1] == "":
         out.pop()
     return "\n".join(out) + "\n" if out else ""

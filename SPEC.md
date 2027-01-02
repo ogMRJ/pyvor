@@ -189,7 +189,7 @@ to a registry directory with `pyvor publish <pkgdir> <registrydir>`
 `--emit-c`, `--emit-llvm`, `--target native|wasm|llvm`), `check [--json]`
 (reports all collected type errors at once), `test`,
 `init`, `add`, `install`, `remove`, `list`, `publish`, `fmt [--check] FILE...`
-(line-based formatter). Package installs record `name version source`
+(AST-based formatter; comments are dropped). Package installs record `name version source`
 entries in `pyvor.lock`, `lsp` (diagnostics language server over stdio). `CC` env
 var selects the C compiler (otherwise
 `cc`, `gcc`, `clang` are probed in order). `pyvor run FILE.pv -- USERARGS...`
@@ -207,7 +207,7 @@ arguments, `join`, `done`; class-object arguments are shared, scalar/list
 arguments are copied). The LSP (`pyvor lsp`) provides diagnostics, hover, and completion
 (name-based: builtin/user definitions, module members after `.`, generic
 methods otherwise; no scope resolution or signature help); there is no
-debugger. `fmt` is line-based. Builds
+debugger. `fmt` is AST-based but drops comments. Builds
 cache generated C and the compiled binary by source hash, but the frontend
 still parses and type-checks on every run (no incremental checking).
 Strings are reference-counted and freed (including
