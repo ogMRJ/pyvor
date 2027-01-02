@@ -458,13 +458,20 @@ class Parser:
             if not self.accept_name("def"):
                 raise PvError("trait body may only contain method signatures", self.peek().line)
             mname = self.expect_name("a method name")
+            mtparams = []
+            if self.accept("<"):
+                while True:
+                    mtparams.append(self.expect_name("a type parameter name").val)
+                    if not self.accept(","):
+                        break
+                self.expect(">")
             params = self._parse_sig_params()
             retann = None
             if self.accept("->"):
                 retann = self.parse_type()
             self.expect_newline()
             methods.append(nd("traitsig", mname.line, name=mname.val, nameline=mname.line,
-                               params=params, retann=retann))
+                               params=params, retann=retann, tparams=mtparams))
         if self.peek().type == "DEDENT":
             self.advance()
         return nd("traitdef", t.line, name=name.val, nameline=name.line, methods=methods)
@@ -1404,9 +1411,12 @@ class Checker:
                     for msig in s["methods"]:
                         if not msig["params"]:
                             raise PvError(f"trait method '{msig['name']}' needs a first parameter (usually 'self')", msig["line"])
+                        _saved_tp = self._cur_tparams
+                        self._cur_tparams = set(msig.get("tparams") or [])
                         ptys = [self._ann_ty(a, pl) if a else T("var") for (_n, a, pl) in msig["params"][1:]]
                         rt = self._ann_ty(msig["retann"], msig["line"]) if msig["retann"] else T("var")
-                        tinfo["methods"][msig["name"]] = {"param_tys": ptys, "ret_ty": rt}
+                        self._cur_tparams = _saved_tp
+                        tinfo["methods"][msig["name"]] = {"param_tys": ptys, "ret_ty": rt, "tparams": list(msig.get("tparams") or [])}
         # Resolve inheritance: effective (flattened) fields per class, then
         # validate method overrides against base signatures.
         for qual in list(self.classes.keys()):
@@ -1443,9 +1453,14 @@ class Checker:
                         raise PvError(f"trait '{tq.split('.')[-1]}' has no method '{mnode['name']}'", mnode["line"])
                     if not mnode["params"]:
                         raise PvError(f"method '{mnode['name']}' needs a first parameter (usually 'self')", mnode["line"])
+                    _saved_tp = self._cur_tparams
+                    self._cur_tparams = set(mnode.get("tparams") or [])
                     ptys = [self._ann_ty(a, pl) if a else T("var") for (_n, a, pl) in mnode["params"][1:]]
                     rt = self._ann_ty(mnode["retann"], mnode["line"]) if mnode["retann"] else T("var")
+                    self._cur_tparams = _saved_tp
                     want = tmethods[mnode["name"]]
+                    if list(mnode.get("tparams") or []) != list(want.get("tparams") or []):
+                        raise PvError(f"impl method '{mnode['name']}' type parameters do not match trait '{tq.split('.')[-1]}'", mnode["line"])
                     if [show_ty(p) for p in ptys] != [show_ty(p) for p in want["param_tys"]] or show_ty(rt) != show_ty(want["ret_ty"]):
                         raise PvError(f"impl method '{mnode['name']}' signature does not match trait '{tq.split('.')[-1]}'", mnode["line"])
                     mnode["qualname"] = f"{cq}.{mnode['name']}"
@@ -1511,7 +1526,7 @@ class Checker:
                 ret_fb = "void" if not mnode.get("has_retval") else "int"
                 mnode["sig"] = ([T("class", cls=qual)] + [resolve_ty(p, "int") for p in minfo["param_tys"]],
                                 resolve_ty(minfo["ret_ty"], ret_fb))
-                mnode["locals_conc"] = {k: resolve_ty(v, "int") for k, v in mnode["env"].items()}
+                mnode["locals_conc"] = {k: resolve_ty(v, "int") for k, v in mnode.get("env", {}).items()}
         self.global_conc = {k: resolve_ty(v, "int") for k, v in self.global_env.items()}
 
     def _effective_fields(self, qual, seen):
@@ -1598,8 +1613,11 @@ class Checker:
                     raise PvError(f"duplicate method '{mname}' in class '{node['name']}'", item["nameline"])
                 if not item["params"]:
                     raise PvError(f"method '{mname}' needs a first parameter (usually 'self')", item["nameline"])
+                _saved_tp = self._cur_tparams
+                self._cur_tparams = set(item.get("tparams") or [])
                 ptys = [self._ann_ty(a, pl) if a else T("var") for (_n, a, pl) in item["params"][1:]]
                 rt = self._ann_ty(item["retann"], item["line"]) if item["retann"] else T("var")
+                self._cur_tparams = _saved_tp
                 item["qualname"] = f"{qual}.{mname}"
                 item["clsqual"] = qual
                 item["cname"] = "pv_mth_" + san_name(qual) + "_" + mname
@@ -1641,6 +1659,8 @@ class Checker:
         self.definite = saved_def
         for mname, minfo in cinfo["methods"].items():
             mnode = minfo["node"]
+            if mnode.get("tparams"):
+                continue  # generic methods are checked per instantiation
             saved = (self.env, self.cur_func, self.cur_node, self.cur_ret_ty, self.cur_needs, self.definite)
             env = {}
             selfname = mnode["params"][0][0]
@@ -1711,6 +1731,21 @@ class Checker:
                 return
             self.unify(ann_d, actual, line, "generic argument type mismatch")
             return
+        if ann_d.kind == "result":
+            act = deref(actual)
+            if act.kind == "result":
+                self._solve_tparam(ann_d.elem, act.elem, subst, line)
+                self._solve_tparam(ann_d.val, act.val, subst, line)
+                return
+            self.unify(ann_d, actual, line, "generic argument type mismatch")
+            return
+        if ann_d.kind == "task":
+            act = deref(actual)
+            if act.kind == "task":
+                self._solve_tparam(ann_d.elem, act.elem, subst, line)
+                return
+            self.unify(ann_d, actual, line, "generic argument type mismatch")
+            return
         self.unify(ann_d, actual, line, "generic argument type mismatch")
 
     def _subst_ty(self, ty, subst):
@@ -1721,6 +1756,10 @@ class Checker:
             return T("list", self._subst_ty(d.elem, subst))
         if d.kind == "dict":
             return T("dict", self._subst_ty(d.elem, subst), self._subst_ty(d.val, subst))
+        if d.kind == "result":
+            return T("result", self._subst_ty(d.elem, subst), self._subst_ty(d.val, subst))
+        if d.kind == "task":
+            return T("task", self._subst_ty(d.elem, subst), cls=d.cls)
         return copy_ty(d)
 
     def _call_generic(self, qual, args, line, call_node=None):
@@ -1845,6 +1884,32 @@ class Checker:
             self.cur_subst = saved_subst
             self.cur_prefix = saved_prefix
         return conc
+
+    def _instantiate_trait_method(self, cq, mname, tps, subst, line):
+        impl = self.classes[cq]["methods"].get(mname)
+        if impl is None:
+            raise PvError(f"class '{cq.split('.')[-1]}' has no method '{mname}'", line)
+        suffix = "_".join(san_name(show_ty(subst[tp])) for tp in tps)
+        iqual = f"{cq}.{mname}$" + suffix
+        if iqual in self.funcs:
+            return iqual
+        node_copy = _copy.deepcopy(impl["node"])
+        node_copy["qualname"] = iqual
+        node_copy["tparams"] = []
+        node_copy["clsqual"] = cq
+        node_copy["cname"] = "pv_mth_" + san_name(iqual)
+        self.funcs[iqual] = {"node": node_copy,
+                             "param_tys": [T("class", cls=cq)] + [self._subst_ty(p, subst) for p in impl["param_tys"]],
+                             "ret_ty": self._subst_ty(impl["ret_ty"], subst),
+                             "prefix": self.classes[cq]["prefix"]}
+        self.instantiated_quals.append(iqual)
+        saved_subst = self.cur_subst
+        self.cur_subst = subst
+        try:
+            self._check_function(node_copy)
+        finally:
+            self.cur_subst = saved_subst
+        return iqual
 
     def _check_user_member(self, modqual, member, args, line, call_node=None):
         fkey = f"{modqual}.{member}"
@@ -2304,6 +2369,19 @@ class Checker:
             minfo = tmethods[name]
             if len(e["args"]) != len(minfo["param_tys"]):
                 raise PvError(f"method '{name}' takes {len(minfo['param_tys'])} argument(s), got {len(e['args'])}", line)
+            _tps = minfo.get("tparams") or []
+            if _tps:
+                subst = {}
+                for a, pt in zip(e["args"], minfo["param_tys"]):
+                    aty = self.check_expr(a)
+                    self._solve_tparam(pt, aty, subst, a["line"])
+                for tp in _tps:
+                    if tp not in subst:
+                        subst[tp] = T("int")
+                e["trait_insts"] = {}
+                for cq in self.trait_impls.get(ot.cls, []):
+                    e["trait_insts"][cq] = self._instantiate_trait_method(cq, name, _tps, subst, line)
+                return self._subst_ty(minfo["ret_ty"], subst)
             for a, pt in zip(e["args"], minfo["param_tys"]):
                 self.unify(copy_ty(pt), self.check_expr(a), a["line"], f"argument type mismatch in method '{name}'")
             return copy_ty(minfo["ret_ty"])
@@ -2329,6 +2407,17 @@ class Checker:
             _owner, minfo = found
             if len(e["args"]) != len(minfo["param_tys"]):
                 raise PvError(f"method '{name}' takes {len(minfo['param_tys'])} argument(s), got {len(e['args'])}", line)
+            _mtps = minfo["node"].get("tparams") or []
+            if _mtps:
+                subst = {}
+                for a, pt in zip(e["args"], minfo["param_tys"]):
+                    aty = self.check_expr(a)
+                    self._solve_tparam(pt, aty, subst, a["line"])
+                for tp in _mtps:
+                    if tp not in subst:
+                        subst[tp] = T("int")
+                e["trait_insts"] = {_owner: self._instantiate_trait_method(_owner, name, _mtps, subst, line)}
+                return self._subst_ty(minfo["ret_ty"], subst)
             for a, pt in zip(e["args"], minfo["param_tys"]):
                 self.unify(pt, self.check_expr(a), a["line"], f"argument type mismatch in method '{name}'")
             return minfo["ret_ty"]
@@ -3917,6 +4006,8 @@ class Gen:
         for qual, cinfo in self.checker.classes.items():
             for mname, minfo in cinfo["methods"].items():
                 mnode = minfo["node"]
+                if mnode.get("tparams"):
+                    continue
                 params, ret = mnode["sig"]
                 ps = ", ".join(f"{self._param_ctype(p)} v_{pname}" for (pname, _a, _l), p in zip(mnode["params"], params))
                 lines.append(f"static {c_type(ret)} {mnode['cname']}({ps});")
@@ -5408,7 +5499,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if ot.kind == "trait":
             tinfo = self.checker.traits[ot.cls]
             minfo = tinfo["methods"][name]
-            ret_ty = minfo["ret_ty"]
+            ret_ty = self.node_ty(e) if e.get("trait_insts") else minfo["ret_ty"]
             ptys = minfo["param_tys"]
             arg_codes = [self._clone_if(c, ptys[idx] if idx < len(ptys) else self.node_ty(a))
                          for idx, (c, a) in enumerate(zip(arg_codes, e["args"]))]
@@ -5423,7 +5514,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             for idx, cq in enumerate(self.checker.trait_impls.get(ot.cls, [])):
                 cinfo = self.checker.classes[cq]
                 cnode = cinfo["methods"][name]["node"]
-                call = f"{cnode['cname']}(({cls_struct(cq)}*){tv}.obj" + (", " + ", ".join(arg_codes) if arg_codes else "") + ")"
+                _cn = self.checker.funcs[e["trait_insts"][cq]]["node"]['cname'] if cq in e.get("trait_insts", {}) else cnode['cname']
+                call = f"{_cn}(({cls_struct(cq)}*){tv}.obj" + (", " + ", ".join(arg_codes) if arg_codes else "") + ")"
                 if rv is not None:
                     cases.append(f"case {idx}: {rv} = {call}; break;")
                 else:
@@ -5464,6 +5556,9 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 raise PvError(f"codegen: class has no method '{name}'", e["line"])
             mnode = minfo["node"]
             self_code = oc if _owner == ot.cls else f"(({cls_struct(_owner)}*)({oc}))"
+            if _owner in e.get("trait_insts", {}):
+                _fd = self.checker.funcs[e["trait_insts"][_owner]]["node"]
+                return self._emit_call(_fd['cname'], [self_code], e["args"], _fd["sig"][0][1:], _fd["sig"][1]), _fd["sig"][1]
             return self._emit_call(mnode['cname'], [self_code], e["args"], mnode["sig"][0][1:], mnode["sig"][1]), mnode["sig"][1]
         if ot.kind == "dict":
             pre = map_prefix(ot)
@@ -6123,6 +6218,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             self.cur_prefix = f["prefix"]
             self.cur_aliases = f["aliases"]
             for _mn, minfo in cinfo["methods"].items():
+                if minfo["node"].get("tparams"):
+                    continue  # generic methods are generated per instantiation
                 body_parts.append(self.gen_function(minfo["node"]))
         entry = self.files[0]
         self.cur_prefix = entry["prefix"]
@@ -6270,7 +6367,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True):
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v3-async1")
+        h.update(b"pyvor-src-v4-gentrait1")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         for f in prog["files"]:

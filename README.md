@@ -201,7 +201,7 @@ table, capabilities, pitfalls, and the edit → `run`/`test` → `check` loop.
 - **Agent-ready diagnostics** — `pyvor check file.pv --json` emits machine-readable `{"file", "line", "error"}`
 - **Native + WebAssembly + LLVM IR** — one portable C backend compiled by cc/gcc/clang (emcc/clang for WASM); `--emit-llvm FILE.ll` and `--target llvm` go through clang's LLVM emitter from the same generated C
 - **Error handling** — `try:`/`except:` (optional `as e` message) catches runtime errors instead of aborting
-- **Modern type features** — generic functions (`def id<T>(x: T) -> T`, monomorphized), enums with payloads + exhaustive `match`, traits with `impl Trait for Class` and trait-typed dispatch
+- **Modern type features** — generic functions (`def id<T>(x: T) -> T`, monomorphized), enums with payloads + exhaustive `match`, traits with `impl Trait for Class`, trait-typed dispatch, and generic trait methods (`def convert<U>(self, x: U) -> U`, monomorphized per impl)
 - **C interop** — `extern fn` declarations call C library functions directly
 - **Tooling** — `pyvor fmt` formatter, all compile errors reported at once, `pyvor.lock` lockfiles, machine-readable `--json` diagnostics; see [SPEC.md](SPEC.md)
 

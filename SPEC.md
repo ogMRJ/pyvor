@@ -128,7 +128,11 @@ Building a 20,000-character string this way peaks at ~2 MB RSS, versus
   `impl Trait for Class:` adds conforming methods to a class. A trait
   name may annotate parameters/variables/returns; values carry a class
   tag and method calls dispatch to the implementing class. Assigning a
-  class that does not implement the trait is a compile error.
+  class that does not implement the trait is a compile error. Trait
+  methods may declare type parameters (`def m<U>(self, x: U) -> U`); impls
+  must repeat them, calls infer them from arguments (uninferred parameters
+  default to `int`), and dispatch monomorphizes per implementing class.
+  Generic methods on concrete classes work the same way.
 - **Result types:** `Result[T, E]` annotations; construct with `Ok(v)` /
   `Err(e)`; test with `.is_ok()` / `.is_err()`, extract with `.ok()` /
   `.err()` / `.unwrap_or(default)`; the `?` operator (`expr?`) returns the
@@ -188,7 +192,8 @@ entry, bare expressions auto-print, a blank line ends a block.
 
 ## 12. Limitations (0.1.x)
 
-No generic trait methods and no generic-class inheritance. Typed errors use `Result[T, E]`
+No generic-subclass inheritance (a class with its own type parameters
+deriving from a generic base). Typed errors use `Result[T, E]`
 (§8); `try/except` remains catch-all with optional error kind filters
 (`Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`, `Runtime`).
 Threads exist via the `thread` module (`spawn` by function name with 0/1
