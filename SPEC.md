@@ -218,8 +218,15 @@ temporaries at assignment, return, print, and loop-variable rebinding);
 lists/dicts are freed at scope exit and on reassignment, and discarded
 statement/print-argument temporaries are freed, but container temporaries
 discarded inside nested expressions may still leak in long-running loops.
-HTTP/net/thread modules are native-only; task boxes are not freed after
-`await`. The C++ compiler is not yet
+HTTP/net/thread modules are native-only. Task boxes are reference-counted
+(first fields `done/refs/scoped`) and freed when the last reference drops:
+after `await` of a fresh spawn, for a discarded spawn statement (joined,
+then freed), and at `scope:` exit. A task handle retained past its scope
+without having been awaited inside keeps its box (and vice versa:
+awaiting it after the scope is unsupported); `race()` loser boxes are
+retained until process exit. Joined thread slots are reused (up to 512
+concurrent threads), and a task spawn that cannot get a thread runs
+synchronously instead. The C++ compiler is not yet
 self-hosted (see §1).
 
 ## 13. Versioning policy

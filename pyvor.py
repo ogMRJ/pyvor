@@ -3729,25 +3729,44 @@ static void pv_net_close(int64_t fd) {
 }
 #ifndef __wasi__
 typedef struct { int64_t id; void* data; } PvThrBox;
-static pthread_t pv_thr_handles[128];
-static volatile int pv_thr_done[128];
-static int pv_thr_count = 0;
+static pthread_t pv_thr_handles[512];
+static volatile int pv_thr_done[512];
+static int pv_thr_state[512];
+static pthread_mutex_t pv_thr_lock = PTHREAD_MUTEX_INITIALIZER;
 static int64_t pv_thread_start(void* (*fn)(void*), void* data) {
-    if (pv_thr_count >= 128) { free(data); return -1; }
+    int slot = -1;
+    pthread_mutex_lock(&pv_thr_lock);
+    for (int i = 0; i < 512; i++) if (pv_thr_state[i] == 0 || pv_thr_state[i] == 2) { slot = i; break; }
+    if (slot >= 0) pv_thr_state[slot] = 1;
+    pthread_mutex_unlock(&pv_thr_lock);
+    if (slot < 0) return -1;
     PvThrBox* box = (PvThrBox*)malloc(sizeof(PvThrBox));
-    box->id = pv_thr_count;
+    box->id = slot;
     box->data = data;
-    int64_t id = pv_thr_count++;
-    pv_thr_done[id] = 0;
-    if (pthread_create(&pv_thr_handles[id], NULL, fn, box) != 0) { free(box); free(data); return -1; }
-    return id;
+    pv_thr_done[slot] = 0;
+    if (pthread_create(&pv_thr_handles[slot], NULL, fn, box) != 0) {
+        free(box);
+        pthread_mutex_lock(&pv_thr_lock); pv_thr_state[slot] = 0; pthread_mutex_unlock(&pv_thr_lock);
+        return -1;
+    }
+    return slot;
 }
 static void pv_thread_join(int64_t id) {
-    if (id < 0 || id >= pv_thr_count) return;
-    pthread_join(pv_thr_handles[id], NULL);
+    if (id < 0 || id >= 512) return;
+    pthread_mutex_lock(&pv_thr_lock);
+    if (pv_thr_state[id] != 1) { pthread_mutex_unlock(&pv_thr_lock); return; }
+    pv_thr_state[id] = 3;
+    pthread_t h = pv_thr_handles[id];
+    pthread_mutex_unlock(&pv_thr_lock);
+    pthread_join(h, NULL);
+    pthread_mutex_lock(&pv_thr_lock); pv_thr_state[id] = 2; pthread_mutex_unlock(&pv_thr_lock);
 }
 static int64_t pv_thread_done(int64_t id) {
-    if (id < 0 || id >= pv_thr_count) return 1;
+    if (id < 0 || id >= 512) return 1;
+    pthread_mutex_lock(&pv_thr_lock);
+    int st = pv_thr_state[id];
+    pthread_mutex_unlock(&pv_thr_lock);
+    if (st == 2) return 1;
     return pv_thr_done[id] ? 1 : 0;
 }
 #else
@@ -3755,18 +3774,27 @@ static int64_t pv_thread_start(void* (*fn)(void*), void* data) { (void)fn; free(
 static void pv_thread_join(int64_t id) { (void)id; }
 static int64_t pv_thread_done(int64_t id) { (void)id; return 1; }
 #endif
-typedef struct PvScopeEnt { int64_t tid; volatile int* done; struct PvScopeEnt* next; } PvScopeEnt;
+typedef struct PvScopeEnt { int64_t tid; volatile int* done; void* box; struct PvScopeEnt* next; } PvScopeEnt;
+typedef struct { volatile int done; int refs; int scoped; } PvTaskBoxBase;
 static _Thread_local PvScopeEnt** pv_scope_cur_slot = NULL;
-static void pv_scope_register(int64_t tid, volatile int* done) {
+static void pv_scope_register(int64_t tid, volatile int* done, void* boxv) {
     if (!pv_scope_cur_slot) return;
     PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
-    e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+    e->tid = tid; e->done = done; e->box = boxv; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+    if (boxv) { PvTaskBoxBase* b = (PvTaskBoxBase*)boxv; b->refs++; b->scoped = 1; }
 }
 typedef struct PvScopeHolder { PvScopeEnt* list; PvScopeEnt** prev; } PvScopeHolder;
 static void pv_scope_cleanup(PvScopeHolder** pp) {
     PvScopeHolder* h = *pp;
     if (!h) return;
-    for (PvScopeEnt* e = h->list; e; e = e->next) { if (!*e->done) pv_thread_join(e->tid); }
+    PvScopeEnt* e = h->list;
+    while (e) {
+        PvScopeEnt* nx = e->next;
+        pv_thread_join(e->tid);
+        if (e->box) { PvTaskBoxBase* b = (PvTaskBoxBase*)e->box; if (b->refs > 0) b->refs--; if (b->refs == 0) free(b); }
+        free(e);
+        e = nx;
+    }
     pv_scope_cur_slot = h->prev;
     free(h);
     *pp = NULL;
@@ -3985,8 +4013,8 @@ class Gen:
                 continue
             _params, _ret = _fd["sig"]
             _san = san_name(_qual)
-            _fields = " ".join(f"{c_type(p)} p{i};" for i, p in enumerate(_params))
-            _fields += (f" {c_type(_ret)} result;" if _ret.kind != "void" else " int _pv_unused;") + " volatile int done;"
+            _fields = "volatile int done; int refs; int scoped; " + " ".join(f"{c_type(p)} p{i};" for i, p in enumerate(_params))
+            _fields += (f" {c_type(_ret)} result;" if _ret.kind != "void" else " int _pv_unused;")
             lines.append(f"typedef struct {{ {_fields} }} PvTaskBox_{_san};")
             lines.append(f"typedef struct {{ PvTaskBox_{_san}* box; int64_t tid; }} PvTask_{_san};")
         for qual in sorted(self.checker.classes.keys()):
@@ -4649,6 +4677,7 @@ class Gen:
                     f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)((PvThrBox*)data)->data;\n"
                     f"    (void){_real}({_callargs});\n"
                     f"    b->done = 1;\n"
+                    f"    free(data);\n"
                     f"    return NULL;\n}}"
                 )
             else:
@@ -4657,6 +4686,7 @@ class Gen:
                     f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)((PvThrBox*)data)->data;\n"
                     f"    b->result = {_real}({_callargs});\n"
                     f"    b->done = 1;\n"
+                    f"    free(data);\n"
                     f"    return NULL;\n}}"
                 )
             _ps = ", ".join(f"{self._param_ctype(p)} v_p{i}" for i, p in enumerate(_params))
@@ -4665,13 +4695,13 @@ class Gen:
                 f"static PvTask_{_san} pv_task_spawn_{_san}({_ps or 'void'}) {{\n"
                 f"    PvTaskBox_{_san}* b = (PvTaskBox_{_san}*)malloc(sizeof(PvTaskBox_{_san}));\n"
                 + _assigns +
-                f"    b->done = 0;\n"
+                f"    b->done = 0; b->refs = 1; b->scoped = 0;\n"
                 f"#ifndef __wasi__\n"
-                f"    PvTask_{_san} t; t.box = b; t.tid = pv_thread_start(pv_task_thread_{_san}, b); pv_scope_register(t.tid, &b->done); return t;\n"
+                f"    PvTask_{_san} t; t.box = b; t.tid = pv_thread_start(pv_task_thread_{_san}, b); if (t.tid < 0) {{ {'(void)' if _ret.kind == 'void' else 'b->result = '}{_real}({_callargs}); b->done = 1; }} pv_scope_register(t.tid, &b->done, b); return t;\n"
                 f"#else\n"
                 + (f"    (void){_real}({_callargs});\n" if _ret.kind == "void" else f"    b->result = {_real}({_callargs});\n")
                 + f"    b->done = 1;\n"
-                f"    pv_scope_register(-1, &b->done);\n"
+                f"    pv_scope_register(-1, &b->done, b);\n"
                 f"    PvTask_{_san} t; t.box = b; t.tid = -1; return t;\n"
                 f"#endif\n}}"
             )
@@ -4864,7 +4894,14 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             ec, et = self.gen_expr(e["e"])
             _san = san_name(et.cls or "anon")
             tmp = self.fresh("task")
-            return f"({{ PvTask_{_san} {tmp} = {ec}; if (!{tmp}.box->done) pv_thread_join({tmp}.tid); {tmp}.box->result; }})", et.elem
+            _is_spawn = e["e"]["k"] == "call"
+            _dec = f"if ({tmp}.box->refs > 0) {tmp}.box->refs--; "
+            _free = f"if ({tmp}.box->refs == 0 && !{tmp}.box->scoped) free({tmp}.box); " if _is_spawn else ""
+            if deref(et.elem).kind == "void":
+                return f"({{ PvTask_{_san} {tmp} = {ec}; pv_thread_join({tmp}.tid); {_dec}{_free}0; }})", et.elem
+            _rv = self.fresh("tr")
+            return (f"({{ PvTask_{_san} {tmp} = {ec}; pv_thread_join({tmp}.tid); "
+                    f"{c_type(et.elem)} {_rv} = {tmp}.box->result; {_dec}{_free}{_rv}; }})"), et.elem
         if k == "binop":
             return self.gen_binop_expr(e)
         if k == "slice":
@@ -5591,19 +5628,19 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 wname = self._thr_name(qual)
                 if not _params:
                     _tid = self.fresh("tid")
-                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, NULL); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})", T("thread")
+                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, NULL); pv_scope_register({_tid}, &pv_thr_done[{_tid}], NULL); {_tid}; }})", T("thread")
                 pty = deref(_params[0])
                 ac = codes[1]
                 at = tys[1]
                 if pty.kind == "class":
                     _tid = self.fresh("tid")
-                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, (void*)({ac})); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})", T("thread")
+                    return f"({{ int64_t {_tid} = pv_thread_start({wname}, (void*)({ac})); pv_scope_register({_tid}, &pv_thr_done[{_tid}], NULL); {_tid}; }})", T("thread")
                 ac = self._copy_for_assign(ac, at, args[1])
                 ac = self._retain_if_borrowed_str(ac, at, args[1])
                 bt = self.fresh("box")
                 _tid = self.fresh("tid")
                 return ("({ " + f"{c_type(pty)}* {bt} = ({c_type(pty)}*)malloc(sizeof({c_type(pty)})); "
-                        f"*{bt} = {ac}; int64_t {_tid} = pv_thread_start({wname}, {bt}); pv_scope_register({_tid}, &pv_thr_done[{_tid}]); {_tid}; }})"), T("thread")
+                        f"*{bt} = {ac}; int64_t {_tid} = pv_thread_start({wname}, {bt}); pv_scope_register({_tid}, &pv_thr_done[{_tid}], NULL); {_tid}; }})"), T("thread")
             if name == "join":
                 return f"pv_thread_join({codes[0]})", T("void")
             if name == "done":
@@ -5845,6 +5882,9 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             else:
                 freefn = f"{map_prefix(deref(et))}free({tmp});"
             return [f"{ind}{{ {c_type(et)} {tmp} = {ec}; {freefn} }}"]
+        if deref(et).kind == "task" and e["k"] == "call":
+            tmp = self.fresh("task")
+            return [f"{ind}{{ PvTask_{san_name(deref(et).cls or 'anon')} {tmp} = {ec}; pv_thread_join({tmp}.tid); if ({tmp}.box->refs > 0) {tmp}.box->refs--; if ({tmp}.box->refs == 0 && !{tmp}.box->scoped) free({tmp}.box); }}"]
         if et.kind == "void":
             return [f"{ind}{ec};"]
         return [f"{ind}(void)({ec});"]
@@ -6533,7 +6573,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True, debug_mode=F
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v7-debug1")
+        h.update(b"pyvor-src-v9-taskfree2")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         h.update(b"debug" if debug_mode else b"nodebug")
