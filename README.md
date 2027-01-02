@@ -242,6 +242,7 @@ pyvor check <file.pv> [--json]         Parse + type-check only (JSON diagnostics
 pyvor fmt [--check] <file.pv>...       Format source in place (AST-based; comments dropped)
 pyvor test [PATH...]                   Run tests/test_*.pv / *_test.pv files
 pyvor repl                             Interactive REPL (blank line ends a block)
+pyvor debug <file.pv> [-- USERARGS...] Breakpoint debugger (b <line>, s, c, p <var>, q)
 pyvor init [NAME]                    Scaffold a project (pyvor.toml)
 pyvor add <name|path|git-url>        Install a package into .pyvor/packages
 pyvor install | remove <name> | list Install deps / remove / list packages
@@ -296,7 +297,7 @@ and  or  not  import  class  needs
 
 - Functions cannot see top-level variables; pass values as parameters.
 - Strings are reference-counted and freed; lists/dicts are freed at scope exit and on reassignment, but container temporaries discarded inside nested expressions may leak in long-running loops.
-- Async tasks spawn threads (synchronous fallback on WASI); `scope:` blocks join tasks spawned inside them on every exit path and `race(...)` returns the first finisher, but there is no debugger yet. Single + generic class inheritance exist (with upcasting). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
+- Async tasks spawn threads (synchronous fallback on WASI); `scope:` blocks join tasks spawned inside them on every exit path and `race(...)` returns the first finisher, but the debugger is minimal (breakpoints/step/print only). Single + generic class inheritance exist (with upcasting). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
 - WebAssembly output needs `emcc`, or `clang` + `wasi-libc` (+ wasm32 compiler-rt builtins); verified with clang 21 + wasi-libc on Linux, run via a WASI runtime (Node's `--experimental-wasi-unstable-preview1` works). The LLVM backend needs `clang`. Test-mode `setjmp` recovery is native-only (assert failures abort under WASI).
 - Dict iteration order is hash order — sort keys first if output must be deterministic.
 - Roadmap: direct (non-C) LLVM emission and self-hosting, richer LSP/debugger, incremental checking.

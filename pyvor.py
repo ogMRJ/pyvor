@@ -3777,6 +3777,18 @@ static PvScopeHolder* pv_scope_enter(void) {
     pv_scope_cur_slot = &h->list;
     return h;
 }
+static int pv_dbg_breaks[100000];
+static int pv_dbg_step = 1;
+static char pv_dbg_cmd[256];
+static int pv_dbg_should_stop(int line) {
+    if (pv_dbg_step) return 1;
+    return line >= 0 && line < 100000 && pv_dbg_breaks[line];
+}
+static void pv_dbg_prompt(void) {
+    printf("debug> "); fflush(stdout);
+    if (!fgets(pv_dbg_cmd, sizeof pv_dbg_cmd, stdin)) { strcpy(pv_dbg_cmd, "q"); return; }
+    pv_dbg_cmd[strcspn(pv_dbg_cmd, "\n")] = '\0';
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;
@@ -3822,12 +3834,13 @@ static PvStr pv_str_slice(PvStr s, int64_t lo, int64_t hi, int64_t step, int has
 
 
 class Gen:
-    def __init__(self, stmts, checker, files=None, test_mode=False, overflow_check=True):
+    def __init__(self, stmts, checker, files=None, test_mode=False, overflow_check=True, debug_mode=False):
         self.stmts = stmts
         self.checker = checker
         self.files = files if files is not None else checker.files
         self.test_mode = test_mode
         self.overflow_check = overflow_check
+        self.debug_mode = debug_mode
         self.thread_wrappers = {}
         self.cur_ptr_params = set()   # list/dict/builder params of current function (passed by pointer)
         self.funcdefs = [s for s in stmts if s["k"] == "funcdef"]
@@ -5836,10 +5849,46 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             return [f"{ind}{ec};"]
         return [f"{ind}(void)({ec});"]
 
+    def _debug_hook_lines(self, s, ind, funcdef):
+        if funcdef is not None:
+            params, _ret = funcdef["sig"]
+            var_tys = {}
+            for (pname, _a, _l), pty in zip(funcdef["params"], params):
+                var_tys[pname] = pty
+            var_tys.update(funcdef["locals_conc"])
+        else:
+            var_tys = dict(self.checker.global_conc)
+        line = s["line"]
+        out = [f"{ind}{{ if (pv_dbg_should_stop({line})) {{",
+               f"{ind}    printf(\"stop at line {line}\\n\");",
+               f"{ind}    for (;;) {{",
+               f"{ind}        pv_dbg_prompt();",
+               f"{ind}        if (!strcmp(pv_dbg_cmd, \"c\")) {{ pv_dbg_step = 0; break; }}",
+               f"{ind}        else if (!strcmp(pv_dbg_cmd, \"s\")) {{ pv_dbg_step = 1; break; }}",
+               f"{ind}        else if (!strncmp(pv_dbg_cmd, \"b \", 2)) {{ int _l = atoi(pv_dbg_cmd + 2); if (_l >= 0 && _l < 100000) pv_dbg_breaks[_l] = 1; printf(\"breakpoint at %d\\n\", _l); }}"]
+        out.append(f"{ind}        else if (!strncmp(pv_dbg_cmd, \"p \", 2)) {{")
+        first = True
+        for vname, vty in var_tys.items():
+            kw = "if" if first else "else if"
+            first = False
+            out.append(f"{ind}            {kw} (!strcmp(pv_dbg_cmd + 2, \"{vname}\")) {{ {print_fn(vty)}(v_{vname}); putchar('\\n'); }}")
+        if var_tys:
+            out.append(f"{ind}            else printf(\"no such variable\\n\");")
+        else:
+            out.append(f"{ind}            printf(\"no such variable\\n\");")
+        out.append(f"{ind}        }}")
+        out.append(f"{ind}        else if (pv_dbg_cmd[0] == 'q') exit(0);")
+        out.append(f"{ind}        else printf(\"commands: c continue, s step, b <line>, p <var>, q quit\\n\");")
+        out.append(f"{ind}    }}")
+        out.append(f"{ind}}} }}")
+        return out
+
     def gen_stmts(self, stmts, level, funcdef=None):
         lines = []
         ind = "    " * level
         for s in stmts:
+            if self.debug_mode and s["k"] not in ("funcdef", "classdef", "enumdef", "traitdef", "impldef", "externdef", "import"):
+                lines.extend(self._debug_hook_lines(s, ind, funcdef))
             lines.extend(self.gen_stmt(s, level, funcdef))
         return lines
 
@@ -6477,16 +6526,17 @@ def check_entry(entry_path):
     return checker
 
 
-def compile_entry(entry_path, test_mode=False, overflow_check=True):
+def compile_entry(entry_path, test_mode=False, overflow_check=True, debug_mode=False):
     prog = load_program(entry_path)
     # Frontend cache: identical loaded sources + flags -> reuse generated C
     # (build_c then reuses the compiled binary from its own cache too).
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v6-scope1")
+        h.update(b"pyvor-src-v7-debug1")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
+        h.update(b"debug" if debug_mode else b"nodebug")
         for f in prog["files"]:
             h.update(f["path"].encode())
             h.update(b"\0")
@@ -6504,7 +6554,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True):
     entry_stmts = prog["files"][0]["stmts"]
     checker.check_program(entry_stmts, prog["files"])
     gen = Gen(entry_stmts, checker, prog["files"], test_mode=test_mode,
-              overflow_check=overflow_check)
+              overflow_check=overflow_check, debug_mode=debug_mode)
     code = gen.generate()
     if cache_path:
         try:
@@ -7591,6 +7641,34 @@ def build_llvm_native(srcfile, out_path, opt="2", march_native=False, overflow_c
                 pass
 
 
+def cmd_debug(args):
+    if not args:
+        print("usage: pyvor debug FILE.pv [-- USERARGS...]", file=sys.stderr)
+        return 2
+    srcfile = args[0]
+    user_args = []
+    if "--" in args:
+        user_args = args[args.index("--") + 1:]
+    if not os.path.isfile(srcfile):
+        print(f"{srcfile}: error: cannot read file '{srcfile}'", file=sys.stderr)
+        return 1
+    try:
+        c_code = compile_entry(srcfile, debug_mode=True)
+    except PvError as err:
+        print(_pv_error_text(srcfile, err), file=sys.stderr)
+        return 1
+    out = os.path.join(tempfile.gettempdir(), f"pyvor_debug_{os.getpid()}")
+    build_c(c_code, out, "2")
+    try:
+        r = subprocess.run([os.path.abspath(out)] + user_args)
+        return r.returncode
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
 def cmd_repl(args):
     history = ""
     prev_out = ""
@@ -7713,6 +7791,7 @@ def main(argv):
         print("  pyvor lsp                         language server (stdio, diagnostics)")
         print("  pyvor repl                        interactive REPL")
         print("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory")
+        print("  pyvor debug FILE.pv [-- USERARGS...]  debug (b <line>, s, c, p <var>, q)")
         print("  pyvor init [NAME]                 scaffold a project")
         print("  pyvor add <name|path|git-url>     install a package into .pyvor/packages")
         print("  pyvor install | remove <name> | list")
@@ -7721,10 +7800,12 @@ def main(argv):
         print(f"Pyvor {VERSION}")
         return 0
     cmd = argv[0]
-    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl", "publish"):
+    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl", "publish", "debug"):
         try:
             if cmd == "publish":
                 return cmd_publish(argv[1:])
+            if cmd == "debug":
+                return cmd_debug(argv[1:])
             if cmd == "repl":
                 return cmd_repl(argv[1:])
             if cmd == "lsp":

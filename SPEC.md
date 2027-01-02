@@ -196,6 +196,8 @@ var selects the C compiler (otherwise
 forwards everything after `--` to the program (see also `os.args()` in built
 binaries). `pyvor repl` is an interactive REPL: history is recompiled per
 entry, bare expressions auto-print, a blank line ends a block.
+`pyvor debug FILE.pv` runs a breakpoint debugger (commands: `c`, `s`,
+`b <line>`, `p <var>`, `q`).
 
 ## 12. Limitations (0.1.x)
 
@@ -206,8 +208,9 @@ Threads exist via the `thread` module (`spawn` by function name with 0/1
 arguments, `join`, `done`; class-object arguments are shared, scalar/list
 arguments are copied). The LSP (`pyvor lsp`) provides diagnostics, hover, and completion
 (name-based: builtin/user definitions, module members after `.`, generic
-methods otherwise; no scope resolution or signature help); there is no
-debugger. `fmt` is AST-based but drops comments. Builds
+methods otherwise; no scope resolution or signature help); the debugger
+is minimal (breakpoints/step/print only; no watchpoints or call-stack
+navigation). `fmt` is AST-based but drops comments. Builds
 cache generated C and the compiled binary by source hash, but the frontend
 still parses and type-checks on every run (no incremental checking).
 Strings are reference-counted and freed (including
