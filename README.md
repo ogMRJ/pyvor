@@ -103,8 +103,8 @@ import fs
 import json
 import base64
 
-fs.write_text("/tmp/opencode/note.txt", "stored")
-print(fs.read_text("/tmp/opencode/note.txt"))
+fs.write_text("note.txt", "stored")
+print(fs.read_text("note.txt"))
 print(json.encode_str_list(["a", "b"]))       # ["a", "b"]
 print(base64.decode(base64.encode("Pyvor")))  # Pyvor
 ```

@@ -4798,10 +4798,18 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                     stmts.append(f"pv_sb_push(&{bname}, {lit});")
                 else:
                     pc, pt = self.gen_expr(part)
+                    if self._is_temp_owned(part, pt):
+                        _ptmp = self.fresh("ft")
+                        stmts.append(f"{c_type(deref(pt))} {_ptmp} = {pc};")
+                        pc = _ptmp
+                    else:
+                        _ptmp = None
                     tmp = self.fresh("fp")
                     stmts.append(f"PvStr {tmp} = {tostr_fn(pt)}({pc});")
                     stmts.append(f"pv_sb_push(&{bname}, {tmp});")
                     stmts.append(f"pv_str_decref({tmp});")
+                    if _ptmp is not None:
+                        stmts.append(self._elem_free_stmt(_ptmp, pt))
             stmts.append(f"PvStr {rname} = pv_sb_build({bname});")
             stmts.append(f"free({bname}.p);")
             stmts.append(f"{rname};")
@@ -4831,7 +4839,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             tmp = f"_pv_c{uid}"
             lines = [f"({{ {c_type(ty)} {tmp} = {zero_expr(ty)};"]
             ec_code, _et2 = self.gen_expr(e["expr"])
-            ec_code = self._clone_if(ec_code, _et2)
+            ec_code = self._copy_for_assign(ec_code, _et2, e["expr"])
+            ec_code = self._retain_if_borrowed_str(ec_code, _et2, e["expr"])
             cond_code = None
             if e.get("cond") is not None:
                 cond_code = self.gen_expr(e["cond"])[0]
@@ -4853,14 +4862,25 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 if ot.kind == "list":
                     _target = it["id"] if it["k"] == "name" else None
                     _may = _target is None or self._body_may_mutate([e["expr"], e.get("cond")], _target)
-                    _snap = self._clone_if(oc, ot) if _may else oc
+                    if self._is_temp_container(it):
+                        # Owned temporary: iterate it in place and free it
+                        # afterwards (no snapshot clone needed).
+                        _snap = oc
+                        _may = True
+                    else:
+                        _snap = self._clone_if(oc, ot) if _may else oc
                     _vget = self._clone_if(f"_pv_v{uid}.d[_pv_i{uid}]", ot.elem)
                     _free = f"{vec_prefix(ot.elem)}free(_pv_v{uid});" if _may else ""
                     lines.append(f"{{ {c_type(ot)} _pv_v{uid} = {_snap}; for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{ v_{e['var']} = {_vget}; {push} }} {_free} }}")
                 elif ot.kind == "dict":
-                    lines.append(f"{{ {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys({oc}); for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{ v_{e['var']} = _pv_v{uid}.d[_pv_i{uid}]; {push} }} }}")
+                    _keys_free = f"free(_pv_v{uid}.d);"
+                    if self._is_temp_container(it):
+                        lines.append(f"{{ {c_type(ot)} _pv_d{uid} = {oc}; {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys(_pv_d{uid}); for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{ v_{e['var']} = _pv_v{uid}.d[_pv_i{uid}]; {push} }} {_keys_free} {self._elem_free_stmt('_pv_d' + str(uid), ot)} }}")
+                    else:
+                        lines.append(f"{{ {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys({oc}); for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{ v_{e['var']} = _pv_v{uid}.d[_pv_i{uid}]; {push} }} {_keys_free} }}")
                 elif ot.kind == "str":
-                    lines.append(f"{{ PvStr _pv_s{uid} = {oc}; for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_s{uid}.n; _pv_i{uid}++) {{ pv_str_decref(v_{e['var']}); v_{e['var']} = pv_sidx_str(_pv_s{uid}, _pv_i{uid}); {push} }} }}")
+                    _sfree = f"pv_str_decref(_pv_s{uid});" if self._is_temp_str(it) else ""
+                    lines.append(f"{{ PvStr _pv_s{uid} = {oc}; for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_s{uid}.n; _pv_i{uid}++) {{ pv_str_decref(v_{e['var']}); v_{e['var']} = pv_sidx_str(_pv_s{uid}, _pv_i{uid}); {push} }} {_sfree} }}")
                 else:
                     raise PvError("codegen: unsupported comprehension iterable", e["line"])
             lines.append(f"{tmp}; }})")
@@ -4918,19 +4938,65 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             spc, has_hi = bound("stop")
             stepc = self.gen_expr(e["step"])[0] if e.get("step") is not None else "1"
             if ot.kind == "str":
-                return f"pv_str_slice({oc}, {sc}, {spc}, {stepc}, {has_lo}, {has_hi})", T("str")
+                _code = f"pv_str_slice({oc}, {sc}, {spc}, {stepc}, {has_lo}, {has_hi})"
+                if self._is_temp_owned(e["obj"], ot):
+                    _tmp = self.fresh("base")
+                    return self._wrap_temp_result([f"PvStr {_tmp} = {oc};"], [f"pv_str_decref({_tmp});"],
+                                                   f"pv_str_slice({_tmp}, {sc}, {spc}, {stepc}, {has_lo}, {has_hi})", T("str"))
+                return _code, T("str")
             if ot.kind == "list":
+                if self._is_temp_owned(e["obj"], ot):
+                    _tmp = self.fresh("base")
+                    # slice() copies element structs shallowly: freeing the
+                    # base backing array transfers the elements to the slice
+                    # (elements skipped by partial/stepped slices leak). For
+                    # scalar elements this is a complete free.
+                    return self._wrap_temp_result([f"{c_type(ot)} {_tmp} = {oc};"], [f"free({_tmp}.d);"],
+                                                   f"{vec_prefix(ot.elem)}slice({_tmp}, {sc}, {spc}, {stepc}, {has_lo}, {has_hi})", ot)
                 return f"{vec_prefix(ot.elem)}slice({oc}, {sc}, {spc}, {stepc}, {has_lo}, {has_hi})", ot
             raise PvError("codegen: slice of non-list/non-str value", e["line"])
         if k == "index":
             oc, ot = self.gen_expr(e["obj"])
             ic, _it = self.gen_expr(e["idx"])
             if ot.kind == "str":
+                if self._is_temp_owned(e["obj"], ot):
+                    _tmp = self.fresh("base")
+                    return self._wrap_temp_result([f"PvStr {_tmp} = {oc};"], [f"pv_str_decref({_tmp});"],
+                                                   f"pv_sidx_str({_tmp}, {ic})", T("str"))
                 return f"pv_sidx_str({oc}, {ic})", T("str")
             if ot.kind == "list":
+                if self._is_temp_owned(e["obj"], ot):
+                    _tmp = self.fresh("base")
+                    _decls = [f"{c_type(ot)} {_tmp} = {oc};"]
+                    _frees = [self._elem_free_stmt(_tmp, ot)]
+                    _ic = ic
+                    if self._is_temp_owned(e["idx"], _it):
+                        _itmp = self.fresh("idx")
+                        _decls.append(f"{c_type(deref(_it))} {_itmp} = {ic};")
+                        _frees.append(self._elem_free_stmt(_itmp, _it))
+                        _ic = _itmp
+                    # Clone the element so it stays valid after the base
+                    # temporary is freed (ownership transfers to the result).
+                    _res = self._clone_elem_expr(f"{vec_prefix(ot.elem)}get({_tmp}, {_ic})", ot.elem)
+                    return self._wrap_temp_result(_decls, _frees, _res, ot.elem)
                 return f"{vec_prefix(ot.elem)}get({oc}, {ic})", ot.elem
             if ot.kind == "dict":
-                return f"{map_prefix(ot)}get_or_abort({oc}, {ic})", ot.val
+                _decls, _frees = [], []
+                _oc, _ic = oc, ic
+                if self._is_temp_owned(e["obj"], ot):
+                    _tmp = self.fresh("base")
+                    _decls.append(f"{c_type(ot)} {_tmp} = {oc};")
+                    _frees.append(self._elem_free_stmt(_tmp, ot))
+                    _oc = _tmp
+                if self._is_temp_owned(e["idx"], _it):
+                    _itmp = self.fresh("idx")
+                    _decls.append(f"{c_type(deref(_it))} {_itmp} = {ic};")
+                    _frees.append(self._elem_free_stmt(_itmp, _it))
+                    _ic = _itmp
+                _res = f"{map_prefix(ot)}get_or_abort({_oc}, {_ic})"
+                if _decls and self._is_temp_owned(e["obj"], ot):
+                    _res = self._clone_elem_expr(_res, ot.val)
+                return self._wrap_temp_result(_decls, _frees, _res, ot.val)
             raise PvError("codegen: index of non-list/non-str/non-dict value", e["line"])
         if k == "attr":
             if e.get("enum_unit") is not None:
@@ -5001,6 +5067,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         """
         codes = list(prefix_codes)
         decls = []
+        decl_frees = []
         for idx, a in enumerate(args):
             pty = param_tys[idx] if idx < len(param_tys) else None
             ac, at = self.gen_expr(a)
@@ -5013,6 +5080,9 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 else:
                     tmp = self.fresh("arg")
                     decls.append(f"{c_type(deref(pty))} {tmp} = {self._copy_for_assign(ac, pty, a)};")
+                    _fs = self._elem_free_stmt(tmp, pty)
+                    if _fs:
+                        decl_frees.append(_fs)
                     codes.append(f"&{tmp}")
             elif pty is not None and deref(pty).kind == "str" and not self._is_temp_str(a):
                 # Borrowed string arg: callee takes its own reference and
@@ -5026,10 +5096,11 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if not decls:
             return call
         body = " ".join(decls)
+        frees = " ".join(decl_frees)
         if ret_ty is None or deref(ret_ty).kind == "void":
-            return "({ " + body + f" {call}; 0; }})"
+            return "({ " + body + f" {call}; {frees} 0; }})"
         rtmp = self.fresh("ret")
-        return "({ " + body + f" {c_type(deref(ret_ty))} {rtmp} = {call}; {rtmp}; }})"
+        return "({ " + body + f" {c_type(deref(ret_ty))} {rtmp} = {call}; {frees} {rtmp}; }})"
 
     def _is_temp_str(self, node):
         """True if evaluating node yields a fresh owned string (rc=1) whose
@@ -5133,6 +5204,10 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 return False
             if k in ("list", "dictlit", "compr"):
                 return True
+            if k == "binop" and node.get("op") == "+" and deref(self.node_ty(node)).kind == "list":
+                return True
+            if k == "slice" and deref(self.node_ty(node)).kind == "list":
+                return True
             if k == "call":
                 fn = node["fn"]
                 if fn["k"] == "name":
@@ -5165,6 +5240,32 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if deref(ty).kind in ("list", "dict", "builder") and not self._is_temp_container(node):
             return self._clone_if(code, ty)
         return code
+
+    def _is_temp_owned(self, node, ty):
+        """True if evaluating node yields a fresh owned str/list/dict whose
+        single ownership the consuming context must release after use
+        (unless it transfers it onward)."""
+        if node is None or ty is None:
+            return False
+        k = deref(ty).kind
+        if k in ("list", "dict"):
+            return self._is_temp_container(node)
+        if k == "str":
+            return self._is_temp_str(node)
+        return False
+
+    def _wrap_temp_result(self, decls, frees, code, ty):
+        """Wrap a C expression computing `code` (type ty) so that the
+        materialised temporaries in decls are freed before the value is
+        yielded. decls: 'T tmp = expr;' strings; frees: free statements."""
+        if not decls:
+            return code, ty
+        body = " ".join(decls)
+        fr = " ".join(frees)
+        if ty is None or deref(ty).kind == "void":
+            return "({ " + body + f" {code}; {fr} 0; }})", ty
+        rtmp = self.fresh("tr")
+        return "({ " + body + f" {c_type(deref(ty))} {rtmp} = {code}; {fr} {rtmp}; }})", ty
 
     def _elem_free_stmt(self, code, ty):
         """C statement (with semicolon) freeing a value of type ty in place.
@@ -5287,17 +5388,40 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             return f"{fn}({lc}, {rc})", T("int")
         return f"(({lc}) {op} ({rc}))", T("int")
 
+    def _gen_binop_with_temps(self, op, lnode, lc, lt, rnode, rc, rt, line):
+        decls, frees = [], []
+
+        def _mat(node, code, ty):
+            if not self._is_temp_owned(node, ty):
+                return code
+            tmp = self.fresh("op")
+            decls.append(f"{c_type(deref(ty))} {tmp} = {code};")
+            if op == "+" and deref(ty).kind == "list":
+                # vec cat copies element structs shallowly: release only
+                # the backing array, transferring the elements.
+                frees.append(f"free({tmp}.d);")
+            else:
+                frees.append(self._elem_free_stmt(tmp, ty))
+            return tmp
+
+        lc2 = _mat(lnode, lc, lt)
+        rc2 = _mat(rnode, rc, rt)
+        code, rty = self.gen_binop(op, lc2, lt, rc2, rt, line)
+        return self._wrap_temp_result(decls, frees, code, rty)
+
     def gen_binop_expr(self, e):
         lc, lt = self.gen_expr(e["l"])
         rc, rt = self.gen_expr(e["r"])
-        return self.gen_binop(e["op"], lc, lt, rc, rt, e["line"])
+        if e["op"] in ("and", "or"):
+            return self.gen_binop(e["op"], lc, lt, rc, rt, e["line"])
+        return self._gen_binop_with_temps(e["op"], e["l"], lc, lt, e["r"], rc, rt, e["line"])
 
     def gen_construct(self, qual, args, e):
         fields = self.checker.classes[qual]["fields_conc"]
         codes = []
         for idx, a in enumerate(args):
             ac, at = self.gen_expr(a)
-            codes.append(self._clone_if(ac, fields[idx][1] if idx < len(fields) else at))
+            codes.append(self._copy_for_assign(ac, fields[idx][1] if idx < len(fields) else at, a))
         for i in range(len(codes), len(fields)):
             _fn, ft, dexpr = fields[i]
             codes.append(self.gen_expr(dexpr)[0] if dexpr is not None else zero_expr(ft))
@@ -5338,7 +5462,40 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
     def gen_method(self, e):
         if e.get("enum_variant") is not None:
             return self._gen_enum_construct(e)
-        return self._gen_method_inner(e)
+        obj = e["obj"]
+        if obj["k"] == "name" and obj["id"] in self.cur_aliases:
+            return self._gen_method_inner(e)
+        try:
+            ot = deref(self.node_ty(obj))
+        except Exception:
+            return self._gen_method_inner(e)
+        if ot.kind not in ("str", "list", "dict"):
+            return self._gen_method_inner(e)
+        decls, frees = [], []
+        oc_override = None
+        obj_temp = self._is_temp_owned(obj, ot)
+        if obj_temp:
+            _oc, _ot = self.gen_expr(obj)
+            _tmp = self.fresh("mobj")
+            decls.append(f"{c_type(ot)} {_tmp} = {_oc};")
+            oc_override = _tmp
+            if e["name"] not in ("keys", "values"):
+                frees.append(self._elem_free_stmt(_tmp, ot))
+        arg_overrides = None
+        if e["name"] != "set":
+            arg_overrides = [None] * len(e["args"])
+            for _idx, _a in enumerate(e["args"]):
+                _at = self.node_ty(_a)
+                if self._is_temp_owned(_a, _at):
+                    _ac, _t2 = self.gen_expr(_a)
+                    _tmp = self.fresh("marg")
+                    decls.append(f"{c_type(deref(_at))} {_tmp} = {_ac};")
+                    frees.append(self._elem_free_stmt(_tmp, _at))
+                    arg_overrides[_idx] = _tmp
+        code, ty = self._gen_method_inner(e, oc_override, arg_overrides)
+        if e["name"] == "get" and ot.kind == "dict" and obj_temp:
+            code = self._clone_elem_expr(code, ty)
+        return self._wrap_temp_result(decls, frees, code, ty)
 
     def gen_call(self, e):
         if e.get("enum_variant") is not None:
@@ -5353,7 +5510,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if name in ("Ok", "Err"):
             rt = self.node_ty(e)
             fn = f"{result_prefix(rt)}{'ok' if name == 'Ok' else 'err'}"
-            return f"{fn}({self._clone_if(arg_codes[0], arg_tys[0])})", rt
+            return f"{fn}({self._copy_for_assign(arg_codes[0], arg_tys[0], e['args'][0])})", rt
         if name == "race":
             _decls = []
             _tmps = []
@@ -5383,11 +5540,21 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if name == "len":
             at = arg_tys[0]
             if at.kind in ("str", "list", "dict"):
+                if self._is_temp_owned(e["args"][0], at):
+                    _tmp = self.fresh("t")
+                    return self._wrap_temp_result([f"{c_type(deref(at))} {_tmp} = {arg_codes[0]};"],
+                                                   [self._elem_free_stmt(_tmp, at)],
+                                                   f"({_tmp}).n", T("int"))
                 return f"({arg_codes[0]}).n", T("int")
             raise PvError("codegen: len() of non-string/non-list/non-dict", e["line"])
         if name == "int":
             at = arg_tys[0]
             if at.kind == "str":
+                if self._is_temp_owned(e["args"][0], at):
+                    _tmp = self.fresh("t")
+                    return self._wrap_temp_result([f"PvStr {_tmp} = {arg_codes[0]};"],
+                                                   [f"pv_str_decref({_tmp});"],
+                                                   f"pv_to_i64({_tmp})", T("int"))
                 return f"pv_to_i64({arg_codes[0]})", T("int")
             if at.kind == "float":
                 return f"((int64_t)({arg_codes[0]}))", T("int")
@@ -5395,11 +5562,21 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if name == "float":
             at = arg_tys[0]
             if at.kind == "str":
+                if self._is_temp_owned(e["args"][0], at):
+                    _tmp = self.fresh("t")
+                    return self._wrap_temp_result([f"PvStr {_tmp} = {arg_codes[0]};"],
+                                                   [f"pv_str_decref({_tmp});"],
+                                                   f"pv_to_f64({_tmp})", T("float"))
                 return f"pv_to_f64({arg_codes[0]})", T("float")
             return f"((double)({arg_codes[0]}))", T("float")
         if name == "bool":
             at = arg_tys[0]
             if at.kind in ("str", "list", "dict"):
+                if self._is_temp_owned(e["args"][0], at):
+                    _tmp = self.fresh("t")
+                    return self._wrap_temp_result([f"{c_type(deref(at))} {_tmp} = {arg_codes[0]};"],
+                                                   [self._elem_free_stmt(_tmp, at)],
+                                                   f"({_tmp}).n != 0", T("bool"))
                 return f"(({arg_codes[0]}).n != 0)", T("bool")
             if at.kind == "result":
                 return f"{result_prefix(at)}is_ok({arg_codes[0]})", T("bool")
@@ -5408,6 +5585,11 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             return f"(({arg_codes[0]}) != 0)", T("bool")
         if name == "str":
             at = arg_tys[0]
+            if self._is_temp_owned(e["args"][0], at):
+                _tmp = self.fresh("t")
+                return self._wrap_temp_result([f"{c_type(deref(at))} {_tmp} = {arg_codes[0]};"],
+                                               [self._elem_free_stmt(_tmp, at)],
+                                               f"{tostr_fn(at)}({_tmp})", T("str"))
             return f"{tostr_fn(at)}({arg_codes[0]})", T("str")
         if name == "flush":
             return "(fflush(stdout), 0)", T("void")
@@ -5433,19 +5615,40 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                     if deref(_pty).kind == "str" and not self._is_temp_str(_a):
                         _ac = f"pv_str_retain({_ac})"
                     else:
-                        _ac = self._clone_if(_ac, _at)
+                        _ac = self._copy_for_assign(_ac, _at, _a)
                     _codes.append(_ac)
                 return f"pv_task_spawn_{san_name(qual)}({', '.join(_codes)})", T("task", ret, cls=qual)
             return self._emit_call(fd['cname'], [], e["args"], _params, ret), ret
         raise PvError(f"codegen: unknown function '{name}'", e["line"])
 
     def gen_module_method(self, mod, name, args, e):
+        decls, frees, overrides = [], [], {}
+        for idx, a in enumerate(args):
+            if mod == "thread" and name == "spawn":
+                continue
+            at = self.node_ty(a)
+            if mod == "sort" and deref(at).kind == "list" and deref(deref(at).elem).kind == "str":
+                continue
+            if self._is_temp_owned(a, at):
+                ac, _t = self.gen_expr(a)
+                tmp = self.fresh("marg")
+                decls.append(f"{c_type(deref(at))} {tmp} = {ac};")
+                frees.append(self._elem_free_stmt(tmp, at))
+                overrides[idx] = tmp
+        code, ty = self._gen_module_method_inner(mod, name, args, e, overrides if overrides else None)
+        return self._wrap_temp_result(decls, frees, code, ty)
+
+    def _gen_module_method_inner(self, mod, name, args, e, code_overrides=None):
         codes = []
         tys = []
-        for a in args:
-            c, t = self.gen_expr(a)
-            codes.append(c)
-            tys.append(t)
+        for _idx, a in enumerate(args):
+            if code_overrides is not None and _idx in code_overrides:
+                codes.append(code_overrides[_idx])
+                tys.append(self.node_ty(a))
+            else:
+                c, t = self.gen_expr(a)
+                codes.append(c)
+                tys.append(t)
 
         def dbl(i):
             return f"((double)({codes[i]}))"
@@ -5658,21 +5861,29 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 return f"pv_net_close({codes[0]})", T("void")
         raise PvError(f"codegen: unknown module function {mod}.{name}()", e["line"])
 
-    def _gen_method_inner(self, e):
+    def _gen_method_inner(self, e, oc_override=None, arg_overrides=None):
         name = e["name"]
         if e["obj"]["k"] == "name" and e["obj"]["id"] in self.cur_aliases:
             target = self.cur_aliases[e["obj"]["id"]]
             if target[0] == "builtin":
                 return self.gen_module_method(target[1], name, e["args"], e)
             return self.gen_user_member_call(e)
-        oc, ot = self.gen_expr(e["obj"])
-        arg_codes = [self.gen_expr(a)[0] for a in e["args"]]
+        if oc_override is not None:
+            oc, ot = oc_override, deref(self.node_ty(e["obj"]))
+        else:
+            oc, ot = self.gen_expr(e["obj"])
+        arg_codes = []
+        for _idx, _a in enumerate(e["args"]):
+            if arg_overrides is not None and arg_overrides[_idx] is not None:
+                arg_codes.append(arg_overrides[_idx])
+            else:
+                arg_codes.append(self.gen_expr(_a)[0])
         if ot.kind == "trait":
             tinfo = self.checker.traits[ot.cls]
             minfo = tinfo["methods"][name]
             ret_ty = self.node_ty(e) if e.get("trait_insts") else minfo["ret_ty"]
             ptys = minfo["param_tys"]
-            arg_codes = [self._clone_if(c, ptys[idx] if idx < len(ptys) else self.node_ty(a))
+            arg_codes = [self._copy_for_assign(c, ptys[idx] if idx < len(ptys) else self.node_ty(a), a)
                          for idx, (c, a) in enumerate(zip(arg_codes, e["args"]))]
             tv = self.fresh("tv")
             stmts = [f"{c_type(ot)} {tv} = {oc};"]
@@ -5834,7 +6045,7 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             else:
                 lc, lt = self.gen_expr(e["args"][0])
                 rc, rt = self.gen_expr(e["args"][1])
-                eqc, _et = self.gen_binop("==", lc, lt, rc, rt, line)
+                eqc, _et = self._gen_binop_with_temps("==", e["args"][0], lc, lt, e["args"][1], rc, rt, line)
                 cond = f"({eqc})" if nm == "assert_ne" else f"(!({eqc}))"
                 msg = f"\"{nm} failed at line {line}\""
             return [f"{ind}if ({cond}) pv_assert_fail({msg});"]
@@ -6315,7 +6526,11 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         if ot.kind == "list":
             target = it["id"] if it["k"] == "name" else None
             may_mutate = target is None or self._body_may_mutate(s["body"], target)
-            snap = self._clone_if(oc, ot) if may_mutate else oc
+            if self._is_temp_container(it):
+                snap = oc
+                may_mutate = True
+            else:
+                snap = self._clone_if(oc, ot) if may_mutate else oc
             lines.append(f"{ind}{{")
             lines.append(f"{ind}    {c_type(ot)} _pv_v{uid} = {snap};")
             lines.append(f"{ind}    for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{")
@@ -6327,12 +6542,20 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             lines.append(f"{ind}}}")
             return lines
         if ot.kind == "dict":
+            _dict_temp = self._is_temp_container(it)
             lines.append(f"{ind}{{")
-            lines.append(f"{ind}    {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys({oc});")
+            if _dict_temp:
+                lines.append(f"{ind}    {c_type(ot)} _pv_d{uid} = {oc};")
+                lines.append(f"{ind}    {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys(_pv_d{uid});")
+            else:
+                lines.append(f"{ind}    {c_type(T('list', ot.elem))} _pv_v{uid} = {map_prefix(ot)}keys({oc});")
             lines.append(f"{ind}    for (int64_t _pv_i{uid} = 0; _pv_i{uid} < _pv_v{uid}.n; _pv_i{uid}++) {{")
             lines.append(f"{ind}        {var} = _pv_v{uid}.d[_pv_i{uid}];")
             lines.extend(self.gen_stmts(s["body"], level + 2, funcdef))
             lines.append(f"{ind}    }}")
+            lines.append(f"{ind}    free(_pv_v{uid}.d);")
+            if _dict_temp:
+                lines.append(f"{ind}    {self._elem_free_stmt('_pv_d' + str(uid), ot)}")
             lines.append(f"{ind}}}")
             return lines
         if ot.kind == "str":
@@ -6343,6 +6566,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             lines.append(f"{ind}        {var} = pv_sidx_str(_pv_s{uid}, _pv_i{uid});")
             lines.extend(self.gen_stmts(s["body"], level + 2, funcdef))
             lines.append(f"{ind}    }}")
+            if self._is_temp_str(it):
+                lines.append(f"{ind}    pv_str_decref(_pv_s{uid});")
             lines.append(f"{ind}}}")
             return lines
         raise PvError("codegen: unsupported for-loop iterable", s["line"])
@@ -6394,6 +6619,10 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
                 argc = f"(*(({at}*)_pv_box->data))"
             lines.append(f"    (void){fd['cname']}({argc});")
             if pty.kind != "class":
+                if pty.kind in self._PTR_KINDS:
+                    _vfree = self._elem_free_stmt(f"(*(({at}*)_pv_box->data))", pty)
+                    if _vfree:
+                        lines.append(f"    {_vfree}")
                 lines.append("    free(_pv_box->data);")
         else:
             lines.append(f"    (void){fd['cname']}();")
@@ -6573,7 +6802,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True, debug_mode=F
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v9-taskfree2")
+        h.update(b"pyvor-src-v11-nestedfree")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         h.update(b"debug" if debug_mode else b"nodebug")
@@ -6583,7 +6812,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True, debug_mode=F
             with open(f["path"], "rb") as fh:
                 h.update(fh.read())
             h.update(b"\0")
-        cache_dir = os.path.join(tempfile.gettempdir(), "pyvor-cache")
+        cache_dir = _pyvor_cache_dir()
         cache_path = os.path.join(cache_dir, "src_" + h.hexdigest() + ".c")
         if os.path.isfile(cache_path):
             with open(cache_path, encoding="utf-8") as fh:
@@ -6697,7 +6926,7 @@ def _fetch_remote_package(name, spec):
     rels = (versions.get(ver) or {}).get("files") or []
     if not rels:
         raise PvError(f"registry package '{name}@{ver}' lists no files")
-    tmpbase = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()
+    tmpbase = _pyvor_tmpdir()
     tmpdir = tempfile.mkdtemp(prefix="pyvor_reg_", dir=tmpbase)
     files = []
     for rel in rels:
@@ -6731,7 +6960,7 @@ def _read_package_source(source):
     if os.path.isfile(source) and source.endswith(".pv"):
         return os.path.splitext(os.path.basename(source))[0], "0.1.0", [(os.path.basename(source), source)]
     if re.match(r"^(https?://|git@)", source):
-        tmpbase = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()
+        tmpbase = _pyvor_tmpdir()
         tmpdir = tempfile.mkdtemp(prefix="pyvor_pkg_", dir=tmpbase)
         dest = os.path.join(tmpdir, "pkg")
         r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", source, dest],
@@ -7513,7 +7742,7 @@ def cmd_test(args):
     for f in files:
         print(f"== {f}")
         c_code = compile_entry(f, test_mode=True)
-        tmpdir = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()
+        tmpdir = _pyvor_tmpdir()
         exe = os.path.join(tmpdir, f"pyvor_test_{os.getpid()}_{abs(hash(f)) % 100000}")
         build_c(c_code, exe, "2")
         try:
@@ -7560,6 +7789,40 @@ def _extra_link_libs():
     return ["-lpthread"]
 
 
+def _pyvor_tmpdir():
+    """Scratch directory for generated C and temporary executables.
+
+    Uses PYVOR_TMPDIR when set, otherwise the OS temp directory. Never
+    hardcodes a harness- or tool-specific path."""
+    env = os.environ.get("PYVOR_TMPDIR")
+    if env:
+        os.makedirs(env, exist_ok=True)
+        return env
+    return tempfile.gettempdir()
+
+
+def _pyvor_cache_dir():
+    """Persistent build cache directory for generated C and binaries."""
+    env = os.environ.get("PYVOR_CACHE_DIR")
+    if env:
+        os.makedirs(env, exist_ok=True)
+        return env
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        path = os.path.join(xdg, "pyvor")
+        os.makedirs(path, exist_ok=True)
+        return path
+    if sys.platform.startswith("win"):
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            path = os.path.join(local, "pyvor", "cache")
+            os.makedirs(path, exist_ok=True)
+            return path
+    path = os.path.join(_pyvor_tmpdir(), "pyvor-cache")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def _find_cc():
     cc = os.environ.get("CC")
     if cc:
@@ -7582,7 +7845,7 @@ def build_c(c_code, out_path, opt="2", march_native=False, overflow_check=True):
     _key.update(b"check" if overflow_check else b"wrap")
     _key.update(b"\0v2\0")
     _key.update(c_code.encode())
-    _cache_dir = os.path.join(tempfile.gettempdir(), "pyvor-cache")
+    _cache_dir = _pyvor_cache_dir()
     _cache_exe = os.path.join(_cache_dir, _key.hexdigest() + (".exe" if sys.platform.startswith("win") else ""))
     try:
         if os.path.isfile(_cache_exe):
@@ -7594,7 +7857,7 @@ def build_c(c_code, out_path, opt="2", march_native=False, overflow_check=True):
             return
     except OSError:
         pass
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False, dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False, dir=_pyvor_tmpdir()) as f:
         f.write(c_code)
         c_path = f.name
     try:
@@ -7716,7 +7979,7 @@ def cmd_repl(args):
 
     def try_compile(source):
         with tempfile.NamedTemporaryFile("w", suffix=".pv", delete=False,
-                                         dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as fh:
+                                         dir=_pyvor_tmpdir()) as fh:
             fh.write(source)
             path = fh.name
         try:

@@ -48,9 +48,9 @@ print(json.encode_str_list(["a", "b"]))
 print(json.encode_str("he said \"hi\""))
 
 # fs + os + time
-fs.write_text("/tmp/opencode/pyvor_modules.txt", "stored")
-print(fs.read_text("/tmp/opencode/pyvor_modules.txt"))
-print(fs.exists("/tmp/opencode/pyvor_modules.txt"))
+fs.write_text("pyvor_modules.txt", "stored")
+print(fs.read_text("pyvor_modules.txt"))
+print(fs.exists("pyvor_modules.txt"))
 print(os.getenv("PYVOR_UNSET_VAR_XYZ") == "")
 
 start = time.now()
