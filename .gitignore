@@ -3,3 +3,4 @@ __pycache__/
 *.pyo
 *.bak*
 .pyvor/
+pyvor_modules.txt
