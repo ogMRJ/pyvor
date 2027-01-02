@@ -1680,10 +1680,39 @@ class Checker:
             self.check_block(mnode["body"])
             (self.env, self.cur_func, self.cur_node, self.cur_ret_ty, self.cur_needs, self.definite) = saved
 
+    def _template_fields(self, qual, seen=None):
+        # Effective fields of a class template: instantiated-base fields (base
+        # type arguments mapped through this template's type parameters)
+        # followed by its own fields. Used for constructor inference.
+        tpl = self.class_templates[qual]
+        node = tpl["node"]
+        seen = (seen or set()) | {qual}
+        fields = []
+        if node.get("base"):
+            bparts = node["base"]
+            if node.get("base_targs"):
+                btq = self._resolve_named(".".join(bparts), self.class_templates)
+                if btq is not None and btq not in seen:
+                    btpl = self.class_templates[btq]
+                    _saved_tp = self._cur_tparams
+                    self._cur_tparams = set(tpl["tparams"])
+                    subst_b = {}
+                    for tp, ann in zip(btpl["tparams"], node["base_targs"]):
+                        subst_b[tp] = self._ann_ty(ann, node["line"])
+                    self._cur_tparams = _saved_tp
+                    for (fn, ft, fd) in self._template_fields(btq, seen):
+                        fields.append((fn, self._subst_ty(ft, subst_b), fd))
+            else:
+                bq = self._resolve_named(".".join(bparts), self.classes)
+                if bq:
+                    fields = list(self._effective_fields(bq, set()))
+        fields += list(tpl["fields"])
+        return fields
+
     def _check_construct(self, qual, args, line, call_node=None):
         if qual in self.class_templates:
             tpl = self.class_templates[qual]
-            tfields = tpl["fields"]
+            tfields = self._template_fields(qual)
             required = sum(1 for _n, _t, d in tfields if d is None)
             if not (required <= len(args) <= len(tfields)):
                 span = f"{required}" if required == len(tfields) else f"{required}..{len(tfields)}"
@@ -1845,8 +1874,6 @@ class Checker:
 
     def _instantiate_class(self, tq, arg_tys, line):
         tpl = self.class_templates[tq]
-        if tpl["node"].get("base"):
-            raise PvError("generic templates with base classes are not supported yet", line)
         key = (tq, tuple(show_ty(a) for a in arg_tys))
         if key in self.class_instantiations:
             return self.class_instantiations[key]
@@ -1861,12 +1888,42 @@ class Checker:
         saved_subst = self.cur_subst
         self.cur_subst = subst
         try:
+            base_qual = None
             fields = []
+            if node_copy.get("base"):
+                bparts = node_copy["base"]
+                if node_copy.get("base_targs"):
+                    btq = self._resolve_named(".".join(bparts), self.class_templates)
+                    if btq is None:
+                        raise PvError(f"unknown generic base class '{'.'.join(bparts)}'", line)
+                    btpl = self.class_templates[btq]
+                    if len(node_copy["base_targs"]) != len(btpl["tparams"]):
+                        raise PvError(f"generic base '{'.'.join(bparts)}' takes {len(btpl['tparams'])} type argument(s), got {len(node_copy['base_targs'])}", line)
+                    barg_tys = [self._ann_ty(a, line) for a in node_copy["base_targs"]]
+                    base_qual = self._instantiate_class(btq, barg_tys, line)
+                else:
+                    base_qual = self._resolve_named(".".join(bparts), self.classes)
+                    if base_qual is None:
+                        if self._resolve_named(".".join(bparts), self.class_templates) is not None:
+                            raise PvError(f"generic base '{'.'.join(bparts)}' needs type arguments (e.g. {bparts[-1]}[int])", line)
+                        raise PvError(f"unknown base class '{'.'.join(bparts)}'", line)
+                if base_qual == conc:
+                    raise PvError("a class cannot inherit from itself", line)
+                fields = list(self._effective_fields(base_qual, set()))
+            inherited = {n for n, _t, _d in fields}
+            seen_default = any(d is not None for _n, _t, d in fields)
             for item in node_copy["body"]:
                 if item["k"] == "annassign":
+                    if item["name"] in inherited:
+                        raise PvError(f"field '{item['name']}' is already defined in a base class of '{conc.split('.')[-1]}'", item["line"])
+                    if item["expr"] is None and seen_default:
+                        raise PvError("fields with defaults must come last in a class (including inherited fields)", item["line"])
+                    if item["expr"] is not None:
+                        seen_default = True
                     fields.append((item["name"], self._ann_ty(item["ann"], item["line"]), item["expr"]))
+                    inherited.add(item["name"])
             cinfo = {"node": node_copy, "prefix": tpl["prefix"], "fields": fields, "methods": {},
-                     "base": None, "own_fields": fields, "fields_ready": True}
+                     "base": base_qual, "own_fields": fields, "fields_ready": True}
             self.classes[conc] = cinfo
             for item in node_copy["body"]:
                 if item["k"] == "funcdef":
@@ -1879,6 +1936,17 @@ class Checker:
                     item["cname"] = "pv_mth_" + san_name(conc) + "_" + item["name"]
                     self._validate_needs(item)
                     cinfo["methods"][item["name"]] = {"node": item, "param_tys": ptys, "ret_ty": rt}
+            if base_qual:
+                for mname, minfo in cinfo["methods"].items():
+                    found = self._lookup_method(base_qual, mname)
+                    if not found:
+                        continue
+                    _owner, binfo = found
+                    if len(binfo["param_tys"]) != len(minfo["param_tys"]):
+                        raise PvError(f"override of '{mname}' must take the same number of arguments as the base method", minfo["node"]["line"])
+                    for bp, mp in zip(binfo["param_tys"], minfo["param_tys"]):
+                        self.unify(bp, mp, minfo["node"]["line"], f"override of '{mname}' parameter type mismatch")
+                    self.unify(binfo["ret_ty"], minfo["ret_ty"], minfo["node"]["line"], f"override of '{mname}' return type mismatch")
             self._check_class_body(node_copy)
         finally:
             self.cur_subst = saved_subst
@@ -6367,7 +6435,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True):
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v4-gentrait1")
+        h.update(b"pyvor-src-v5-geninh1")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         for f in prog["files"]:

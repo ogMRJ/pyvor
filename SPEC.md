@@ -147,7 +147,10 @@ Building a 20,000-character string this way peaks at ~2 MB RSS, versus
   fields (base fields first, constructor takes all fields positionally,
   defaults must trail across the whole chain), inherited methods callable
   on subclass values (self is cast to the defining base class), and
-  same-signature method overrides. No upcasting to base-typed variables yet.
+  same-signature method overrides. Subclass values may be assigned where
+  the base type is expected (upcasting). Generic bases may be instantiated
+  (`class Sub(Base[int])`), and generic subclasses may inherit with mapped
+  type arguments (`class Wrap<U>(Box[U])`).
 - **FFI:** `extern fn name(params) -> ret` (optionally `= "csymbol"`)
   declares a C function linked from libm/libc. Parameter/return types
   are restricted to `int`/`float`/`bool`/`void` in 0.1.x, and the C
@@ -192,8 +195,7 @@ entry, bare expressions auto-print, a blank line ends a block.
 
 ## 12. Limitations (0.1.x)
 
-No generic-subclass inheritance (a class with its own type parameters
-deriving from a generic base). Typed errors use `Result[T, E]`
+Typed errors use `Result[T, E]`
 (§8); `try/except` remains catch-all with optional error kind filters
 (`Overflow`, `DivZero`, `Bounds`, `Assert`, `Io`, `Runtime`).
 Threads exist via the `thread` module (`spawn` by function name with 0/1
