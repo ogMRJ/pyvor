@@ -1,0 +1,14 @@
+# Structured concurrency: scope joins every task spawned inside it at exit.
+# race() returns the first finisher's result; the loser is joined by scope.
+
+async def compute(n: int) -> int:
+    total = 0
+    for i in range(n):
+        total += i
+    return total
+
+scope:
+    a = compute(100)
+    b = compute(100)
+    print(race(a, b))
+print(await a + await b)

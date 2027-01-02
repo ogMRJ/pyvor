@@ -140,7 +140,11 @@ Building a 20,000-character string this way peaks at ~2 MB RSS, versus
   tag and payload. `bool(result)` is `is_ok()`.
 - **Async:** `async def f(...) -> T:` — calling an async function spawns a
   thread immediately and returns `Task[T]`; `await task` joins and yields
-  the result (awaiting twice returns the cached result). Async parameters
+  the result (awaiting twice returns the cached result). `race(t1, t2, ...)`
+  polls tasks and returns the first finisher's result (losers keep running
+  detached unless inside a `scope:` block, which joins every task spawned
+  inside it on every exit path — normal exit, `return`, `break`, and
+  `continue` — via a compiler cleanup hook). Async parameters
   cannot be list/dict/builder in 0.1.x (arguments are copied into the task
   at spawn). On WASI, tasks run synchronously at spawn (no threads).
 - **Inheritance:** `class Sub(Base):` — single inheritance with flattened

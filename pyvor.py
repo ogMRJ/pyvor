@@ -2903,6 +2903,19 @@ class Checker:
             if name == "Ok":
                 return T("result", at, T("var"))
             return T("result", T("var"), at)
+        if name == "race":
+            if len(e["args"]) < 1:
+                raise PvError("race() takes at least 1 task argument", line)
+            elem = None
+            for a in e["args"]:
+                at = deref(self.check_expr(a))
+                if at.kind != "task":
+                    raise PvError("race() arguments must be tasks (call an async function first)", a["line"])
+                if elem is None:
+                    elem = at.elem
+                else:
+                    self.unify(elem, at.elem, a["line"], "race() task result types must match")
+            return elem
         if name == "print":
             self._require_cap("io", line, "print()")
             for a in e["args"]:
@@ -3749,6 +3762,21 @@ static void pv_scope_register(int64_t tid, volatile int* done) {
     PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
     e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
 }
+typedef struct PvScopeHolder { PvScopeEnt* list; PvScopeEnt** prev; } PvScopeHolder;
+static void pv_scope_cleanup(PvScopeHolder** pp) {
+    PvScopeHolder* h = *pp;
+    if (!h) return;
+    for (PvScopeEnt* e = h->list; e; e = e->next) { if (!*e->done) pv_thread_join(e->tid); }
+    pv_scope_cur_slot = h->prev;
+    free(h);
+    *pp = NULL;
+}
+static PvScopeHolder* pv_scope_enter(void) {
+    PvScopeHolder* h = (PvScopeHolder*)malloc(sizeof(PvScopeHolder));
+    h->list = NULL; h->prev = pv_scope_cur_slot;
+    pv_scope_cur_slot = &h->list;
+    return h;
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;
@@ -3894,6 +3922,7 @@ class Gen:
         lines.append("#endif")
         lines.append("#include <time.h>")
         lines.append("#include <unistd.h>")
+        lines.append("#include <sched.h>")
         lines.append("#ifndef __wasi__")
         lines.append("#ifdef _WIN32")
         lines.append("#include <winsock2.h>")
@@ -5275,6 +5304,30 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             rt = self.node_ty(e)
             fn = f"{result_prefix(rt)}{'ok' if name == 'Ok' else 'err'}"
             return f"{fn}({self._clone_if(arg_codes[0], arg_tys[0])})", rt
+        if name == "race":
+            _decls = []
+            _tmps = []
+            for _ac, _at in zip(arg_codes, arg_tys):
+                _tmp = self.fresh("race")
+                _decls.append(f"PvTask_{san_name(_at.cls)} {_tmp} = {_ac};")
+                _tmps.append(_tmp)
+            _rt = arg_tys[0].elem
+            _cond = " || ".join(f"{_t}.box->done" for _t in _tmps)
+            _body = " ".join(_decls)
+            if deref(_rt).kind == "void":
+                _body += f"while (!({_cond})) sched_yield();"
+                for _t in _tmps:
+                    _body += f"if ({_t}.box->done) {{ pv_thread_join({_t}.tid); break; }}"
+                _body += " 0;"
+            else:
+                _rv = self.fresh("rr")
+                _body += f"{c_type(_rt)} {_rv} = {zero_expr(_rt)};"
+                _body += f"while (!({_cond})) sched_yield();"
+                for _i, _t in enumerate(_tmps):
+                    _kw = "if" if _i == 0 else "else if"
+                    _body += f"{_kw} ({_t}.box->done) {{ pv_thread_join({_t}.tid); {_rv} = {_t}.box->result; }}"
+                _body += f" {_rv};"
+            return f"({{ {_body} }})", _rt
         if name == "print":
             return "0", T("void")
         if name == "len":
@@ -6027,12 +6080,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
             uid = self.counter
             self.counter += 1
             lines = [f"{ind}{{",
-                     f"{ind}    PvScopeEnt* _pv_scope{uid} = NULL;",
-                     f"{ind}    PvScopeEnt** _pv_prev{uid} = pv_scope_cur_slot;",
-                     f"{ind}    pv_scope_cur_slot = &_pv_scope{uid};"]
+                     f"{ind}    PvScopeHolder* _pv_h{uid} __attribute__((cleanup(pv_scope_cleanup))) = pv_scope_enter();"]
             lines.extend(self.gen_stmts(s["body"], level + 1, funcdef))
-            lines.append(f"{ind}    pv_scope_cur_slot = _pv_prev{uid};")
-            lines.append(f"{ind}    for (PvScopeEnt* _pv_e{uid} = _pv_scope{uid}; _pv_e{uid}; _pv_e{uid} = _pv_e{uid}->next) {{ if (!*_pv_e{uid}->done) pv_thread_join(_pv_e{uid}->tid); }}")
             lines.append(f"{ind}}}")
             return lines
         if k == "for":
@@ -6435,7 +6484,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True):
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v5-geninh1")
+        h.update(b"pyvor-src-v6-scope1")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         for f in prog["files"]:
