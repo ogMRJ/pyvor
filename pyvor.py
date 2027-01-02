@@ -3141,6 +3141,92 @@ def zero_expr(t):
 
 
 _SCALAR_AND_STR_HELPERS = r'''
+#if defined(__GNUC__) || defined(__clang__)
+typedef double pv_f64x2 __attribute__((vector_size(16)));
+#else
+typedef double pv_f64x2[2];
+#endif
+static inline void pv_simd_vadd(const double* a, const double* b, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        vr = va + vb;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] + b[i];
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] + b[i];
+#endif
+}
+static inline void pv_simd_vmul(const double* a, const double* b, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        vr = va * vb;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] * b[i];
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] * b[i];
+#endif
+}
+static inline void pv_simd_vadd_scalar(const double* a, double s, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    pv_f64x2 vs = {s, s};
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        vr = va + vs;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] + s;
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] + s;
+#endif
+}
+static inline void pv_simd_vmul_scalar(const double* a, double s, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    pv_f64x2 vs = {s, s};
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        vr = va * vs;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] * s;
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] * s;
+#endif
+}
+static inline double pv_simd_vdot(const double* a, const double* b, int64_t n) {
+    double s = 0.0;
+#if defined(__GNUC__) || defined(__clang__)
+    pv_f64x2 acc = {0.0, 0.0};
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        acc += va * vb;
+    }
+    double lanes[2];
+    __builtin_memcpy(lanes, &acc, sizeof acc);
+    s = lanes[0] + lanes[1];
+    for (; i < n; i++) s += a[i] * b[i];
+#else
+    for (int64_t i = 0; i < n; i++) s += a[i] * b[i];
+#endif
+    return s;
+}
+
 #define PV_STR_MAGIC ((int64_t)0x5056535452524343LL)
 static PvStr pv_str_alloc(int64_t n) {
     char* base = (char*)malloc((size_t)n + 17);
@@ -3808,6 +3894,18 @@ static PvScopeHolder* pv_scope_enter(void) {
 static int pv_dbg_breaks[100000];
 static int pv_dbg_step = 1;
 static char pv_dbg_cmd[256];
+static char pv_dbg_watch[16][64];
+static char pv_dbg_wval[16][512];
+static int pv_dbg_nwatch = 0;
+static const char* pv_dbg_frames[256];
+static int pv_dbg_depth = 0;
+static void pv_dbg_enter(const char* name) {
+    if (pv_dbg_depth < 256) pv_dbg_frames[pv_dbg_depth++] = name;
+}
+static void pv_dbg_leave(void) { if (pv_dbg_depth > 0) pv_dbg_depth--; }
+#if defined(__GNUC__) || defined(__clang__)
+static void pv_dbg_anchor_cleanup(void* p) { (void)p; pv_dbg_leave(); }
+#endif
 static int pv_dbg_should_stop(int line) {
     if (pv_dbg_step) return 1;
     return line >= 0 && line < 100000 && pv_dbg_breaks[line];
@@ -3816,6 +3914,28 @@ static void pv_dbg_prompt(void) {
     printf("debug> "); fflush(stdout);
     if (!fgets(pv_dbg_cmd, sizeof pv_dbg_cmd, stdin)) { strcpy(pv_dbg_cmd, "q"); return; }
     pv_dbg_cmd[strcspn(pv_dbg_cmd, "\n")] = '\0';
+}
+static void pv_dbg_backtrace(void) {
+    for (int i = pv_dbg_depth - 1; i >= 0; i--)
+        printf("  #%d %s\n", pv_dbg_depth - 1 - i, pv_dbg_frames[i]);
+    if (pv_dbg_depth == 0) printf("  (no frames)\n");
+}
+static const char* pv_dbg_str(PvStr s, char* buf, size_t cap) {
+    int64_t n = s.n < (int64_t)cap - 1 ? s.n : (int64_t)cap - 1;
+    if (n > 0 && s.p) memcpy(buf, s.p, (size_t)n);
+    buf[n] = '\0';
+    return buf;
+}
+static void pv_dbg_set_watch(const char* name, const char* val) {
+    for (int i = 0; i < pv_dbg_nwatch; i++)
+        if (!strcmp(pv_dbg_watch[i], name)) { strcpy(pv_dbg_wval[i], val); printf("watching %s\n", name); return; }
+    if (pv_dbg_nwatch >= 16) { printf("too many watchpoints\n"); return; }
+    strncpy(pv_dbg_watch[pv_dbg_nwatch], name, 63);
+    pv_dbg_watch[pv_dbg_nwatch][63] = '\0';
+    strncpy(pv_dbg_wval[pv_dbg_nwatch], val, 511);
+    pv_dbg_wval[pv_dbg_nwatch][511] = '\0';
+    pv_dbg_nwatch++;
+    printf("watching %s\n", name);
 }
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
@@ -4272,33 +4392,33 @@ class Gen:
                     f"static inline {vtname} {pre}vadd({vtname} a, {vtname} b) {{\n"
                     f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                     f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + b.d[i]; }}\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vadd(a.d, b.d, r.d, a.n); }}\n"
                     f"    return r;\n}}"
                 )
                 out.append(
                     f"static inline {vtname} {pre}vmul({vtname} a, {vtname} b) {{\n"
                     f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                     f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * b.d[i]; }}\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vmul(a.d, b.d, r.d, a.n); }}\n"
                     f"    return r;\n}}"
                 )
                 out.append(
                     f"static inline {vtname} {pre}vadd_scalar({vtname} a, double s) {{\n"
                     f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + s; }}\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vadd_scalar(a.d, s, r.d, a.n); }}\n"
                     f"    return r;\n}}"
                 )
                 out.append(
                     f"static inline {vtname} {pre}vmul_scalar({vtname} a, double s) {{\n"
                     f"    {vtname} r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * s; }}\n"
+                    f"    if (a.n > 0) {{ r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vmul_scalar(a.d, s, r.d, a.n); }}\n"
                     f"    return r;\n}}"
                 )
                 out.append(
                     f"static inline double {pre}vdot({vtname} a, {vtname} b) {{\n"
                     f"    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                     f"    double s = 0.0;\n"
-                    f"    for (int64_t i = 0; i < a.n; i++) s += a.d[i] * b.d[i];\n"
+                    f"    s = pv_simd_vdot(a.d, b.d, a.n);\n"
                     f"    return s;\n}}"
                 )
                 out.append(
@@ -6128,10 +6248,39 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         else:
             out.append(f"{ind}            printf(\"no such variable\\n\");")
         out.append(f"{ind}        }}")
+        out.append(f"{ind}        else if (!strcmp(pv_dbg_cmd, \"bt\")) {{ pv_dbg_backtrace(); }}")
+        out.append(f"{ind}        else if (!strncmp(pv_dbg_cmd, \"w \", 2)) {{")
+        _wfirst = True
+        for vname, vty in var_tys.items():
+            _kw = "if" if _wfirst else "else if"
+            _wfirst = False
+            out.append(f"{ind}            {_kw} (!strcmp(pv_dbg_cmd + 2, \"{vname}\")) {{"
+                       f" char _pv_wb[512]; pv_dbg_set_watch(\"{vname}\", "
+                       f"pv_dbg_str({tostr_fn(vty)}(v_{vname}), _pv_wb, sizeof _pv_wb)); }}")
+        out.append(f"{ind}            else printf(\"no such variable\\n\");")
+        out.append(f"{ind}        }}")
         out.append(f"{ind}        else if (pv_dbg_cmd[0] == 'q') exit(0);")
-        out.append(f"{ind}        else printf(\"commands: c continue, s step, b <line>, p <var>, q quit\\n\");")
+        out.append(f"{ind}        else printf(\"commands: c continue, s step, b <line>, p <var>, w <var>, bt, q quit\\n\");")
         out.append(f"{ind}    }}")
         out.append(f"{ind}}} }}")
+        # Watchpoint check: runs at every hook, even when not stopping, so a
+        # watched variable changing between breakpoints forces a stop.
+        if var_tys:
+            wlines = [f"{ind}if (!pv_dbg_step && pv_dbg_nwatch > 0) {{",
+                      f"{ind}    char _pv_dbuf[512];"]
+            for vname, vty in var_tys.items():
+                wlines.append(f"{ind}    {{ char _pv_wb[512]; snprintf(_pv_dbuf, sizeof _pv_dbuf, \"%s\", "
+                              f"pv_dbg_str({tostr_fn(vty)}(v_{vname}), _pv_wb, sizeof _pv_wb));")
+                wlines.append(f"{ind}        for (int _pv_wi = 0; _pv_wi < pv_dbg_nwatch; _pv_wi++) {{")
+                wlines.append(f"{ind}            if (!strcmp(pv_dbg_watch[_pv_wi], \"{vname}\") && strcmp(pv_dbg_wval[_pv_wi], _pv_dbuf)) {{")
+                wlines.append(f"{ind}                strcpy(pv_dbg_wval[_pv_wi], _pv_dbuf);")
+                wlines.append(f"{ind}                printf(\"watch {vname} changed to %s\\n\", _pv_dbuf);")
+                wlines.append(f"{ind}                pv_dbg_step = 1;")
+                wlines.append(f"{ind}            }}")
+                wlines.append(f"{ind}        }}")
+                wlines.append(f"{ind}    }}")
+            wlines.append(f"{ind}}}")
+            out += wlines
         return out
 
     def gen_stmts(self, stmts, level, funcdef=None):
@@ -6579,7 +6728,13 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         self.cur_ptr_params = {pname for (pname, _a, _l), p in zip(fd["params"], params)
                                 if deref(p).kind in self._PTR_KINDS}
         ps = ", ".join(f"{self._param_ctype(p)} v_{pname}" for (pname, _a, _l), p in zip(fd["params"], params))
-        lines = [f"static {c_type(ret)} {fd.get('cname') or ('pv_fn_' + fd['name'])}({ps or 'void'}) {{"]
+        cname = fd.get("cname") or ("pv_fn_" + fd["name"])
+        lines = [f"static {c_type(ret)} {cname}({ps or 'void'}) {{"]
+        if self.debug_mode:
+            lines.append(f"    pv_dbg_enter(\"{c_escape(fd.get('qualname') or fd['name'])}\");")
+            lines.append("#if defined(__GNUC__) || defined(__clang__)")
+            lines.append("    __attribute__((cleanup(pv_dbg_anchor_cleanup))) int _pv_dbg_anchor = 0; (void)_pv_dbg_anchor;")
+            lines.append("#endif")
         pnames = {p[0] for p in fd["params"]}
         for lname, lty in fd["locals_conc"].items():
             if lname in pnames:
@@ -6661,6 +6816,8 @@ static PvStr pv_sjoin(PvStr sep, PvVec_str xs) {
         self.cur_aliases = entry["aliases"]
         self.cur_ptr_params = set()
         lines = ["int main(int argc, char** argv) {", "    pv_argc = argc; pv_argv = argv;"]
+        if self.debug_mode:
+            lines.append('    pv_dbg_enter("main");')
         if self.test_mode:
             tests = [s for s in self.funcdefs if s["name"].startswith("test_") and not s["params"]]
             lines.append("    volatile int fails = 0;")
@@ -6802,7 +6959,7 @@ def compile_entry(entry_path, test_mode=False, overflow_check=True, debug_mode=F
     cache_path = None
     try:
         h = hashlib.sha256()
-        h.update(b"pyvor-src-v11-nestedfree")
+        h.update(b"pyvor-src-v15-simd")
         h.update(b"test" if test_mode else b"prog")
         h.update(b"check" if overflow_check else b"wrap")
         h.update(b"debug" if debug_mode else b"nodebug")
@@ -7060,6 +7217,66 @@ def cmd_publish(args):
         _json.dump(index, fh, indent=2, sort_keys=True)
         fh.write("\n")
     print(f"published {name}@{version} ({len(rels)} file(s)) to {os.path.join(regdir, name)}")
+    return 0
+
+
+def cmd_registry(args):
+    """Host a registry directory over HTTP: pyvor registry serve DIR [--port N].
+
+    Serves the layout written by `pyvor publish` (<name>/index.json and
+    <name>/<version>/<file>) so other users can run
+    PYVOR_REGISTRY_URL=http://host:port pyvor add <name>[@version]."""
+    if not args or args[0] != "serve":
+        print("usage: pyvor registry serve <registry-dir> [--port N]", file=sys.stderr)
+        return 2
+    regdir = None
+    port = 8787
+    i = 1
+    while i < len(args):
+        if args[i] == "--port" and i + 1 < len(args):
+            try:
+                port = int(args[i + 1])
+            except ValueError:
+                raise PvError("registry --port must be an integer")
+            i += 2
+        elif regdir is None:
+            regdir = args[i]
+            i += 1
+        else:
+            raise PvError(f"unexpected registry argument '{args[i]}'")
+    if not regdir or not os.path.isdir(regdir):
+        raise PvError(f"registry directory not found: {regdir}")
+    root = os.path.realpath(regdir)
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import unquote, urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            rel = unquote(urlsplit(self.path).path).lstrip("/")
+            target = os.path.realpath(os.path.join(root, rel))
+            if not (target == root or target.startswith(root + os.sep)) or not os.path.isfile(target):
+                self.send_error(404, "not found")
+                return
+            ctype = "application/json" if target.endswith(".json") else "text/plain; charset=utf-8"
+            with open(target, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, fmt, *args_):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"Pyvor registry serving {root} at http://127.0.0.1:{port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
     return 0
 
 
@@ -8094,6 +8311,7 @@ def main(argv):
         print("  pyvor lsp                         language server (stdio, diagnostics)")
         print("  pyvor repl                        interactive REPL")
         print("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory")
+        print("  pyvor registry serve <regdir> [--port N]  host a registry over HTTP")
         print("  pyvor debug FILE.pv [-- USERARGS...]  debug (b <line>, s, c, p <var>, q)")
         print("  pyvor init [NAME]                 scaffold a project")
         print("  pyvor add <name|path|git-url>     install a package into .pyvor/packages")
@@ -8103,8 +8321,10 @@ def main(argv):
         print(f"Pyvor {VERSION}")
         return 0
     cmd = argv[0]
-    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl", "publish", "debug"):
+    if cmd in ("init", "add", "install", "remove", "list", "test", "fmt", "lsp", "repl", "publish", "debug", "registry"):
         try:
+            if cmd == "registry":
+                return cmd_registry(argv[1:])
             if cmd == "publish":
                 return cmd_publish(argv[1:])
             if cmd == "debug":

@@ -296,11 +296,13 @@ and  or  not  import  class  needs
 ## Limitations & roadmap
 
 - Functions cannot see top-level variables; pass values as parameters.
-- Strings are reference-counted and freed; lists/dicts are freed at scope exit and on reassignment, but container temporaries discarded inside nested expressions may leak in long-running loops.
-- Async tasks spawn threads (synchronous fallback on WASI); `scope:` blocks join tasks spawned inside them on every exit path and `race(...)` returns the first finisher, but the debugger is minimal (breakpoints/step/print only). Task boxes are freed after `await`/scope exit; don't await a task after its scope has exited. Single + generic class inheritance exist (with upcasting). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
+- Strings are reference-counted and freed; lists/dicts are freed at scope exit, on reassignment, and as discarded statement/print/nested-expression temporaries.
+- Async tasks spawn threads (synchronous fallback on WASI); `scope:` blocks join tasks spawned inside them on every exit path and `race(...)` returns the first finisher, but the debugger supports breakpoints, step, print, watchpoints (`w <var>`), and backtraces (`bt`). Task boxes are freed after `await`/scope exit; don't await a task after its scope has exited. Single + generic class inheritance exist (with upcasting). `pyvor lsp` provides diagnostics, hover, and completion (name-based, no scope resolution).
 - WebAssembly output needs `emcc`, or `clang` + `wasi-libc` (+ wasm32 compiler-rt builtins); verified with clang 21 + wasi-libc on Linux, run via a WASI runtime (Node's `--experimental-wasi-unstable-preview1` works). The LLVM backend needs `clang`. Test-mode `setjmp` recovery is native-only (assert failures abort under WASI).
 - Dict iteration order is hash order — sort keys first if output must be deterministic.
-- Roadmap: direct (non-C) LLVM emission and self-hosting, richer LSP/debugger, incremental checking.
+- The `simd` module uses explicit 128-bit vector intrinsics (GCC/Clang `vector_size` → SSE/AVX/NEON) for `vadd/vmul/vadd_scalar/vmul_scalar/vdot`.
+- Host a registry with `pyvor registry serve <regdir> [--port N]` after `pyvor publish`; install with `PYVOR_REGISTRY_URL` and `pyvor add name[@version]`.
+- Roadmap: direct (non-C) LLVM emission and self-hosting, WASM `http`/`net`/`thread`, richer LSP/debugger, per-module incremental checking.
 
 ---
 

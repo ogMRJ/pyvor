@@ -196,8 +196,10 @@ var selects the C compiler (otherwise
 forwards everything after `--` to the program (see also `os.args()` in built
 binaries). `pyvor repl` is an interactive REPL: history is recompiled per
 entry, bare expressions auto-print, a blank line ends a block.
-`pyvor debug FILE.pv` runs a breakpoint debugger (commands: `c`, `s`,
-`b <line>`, `p <var>`, `q`).
+`pyvor debug FILE.pv` runs a source debugger (commands: `c`, `s`,
+`b <line>`, `p <var>`, `w <var>`, `bt`, `q`). `pyvor publish <pkgdir> <regdir>`
+writes a registry and `pyvor registry serve <regdir> [--port N]` hosts it
+over HTTP for `PYVOR_REGISTRY_URL` installs.
 
 ## 12. Limitations (0.1.x)
 
@@ -209,15 +211,16 @@ arguments, `join`, `done`; class-object arguments are shared, scalar/list
 arguments are copied). The LSP (`pyvor lsp`) provides diagnostics, hover, and completion
 (name-based: builtin/user definitions, module members after `.`, generic
 methods otherwise; no scope resolution or signature help); the debugger
-is minimal (breakpoints/step/print only; no watchpoints or call-stack
-navigation). `fmt` is AST-based but drops comments. Builds
-cache generated C and the compiled binary by source hash, but the frontend
-still parses and type-checks on every run (no incremental checking).
+supports breakpoints, step, print, watchpoints (`w <var>`), and a call
+backtrace (`bt`) — no conditional breakpoints or source navigation. `fmt` is AST-based but drops comments. Builds
+cache generated C and the compiled binary by source hash: unchanged programs
+skip type-checking, code generation, and C compilation (parsing still runs to
+resolve imports), but there is no per-module incremental re-checking.
 Strings are reference-counted and freed (including
 temporaries at assignment, return, print, and loop-variable rebinding);
 lists/dicts are freed at scope exit and on reassignment, and discarded
-statement/print-argument temporaries are freed, but container temporaries
-discarded inside nested expressions may still leak in long-running loops.
+statement, print-argument, and nested-expression container temporaries are
+freed.
 HTTP/net/thread modules are native-only. Task boxes are reference-counted
 (first fields `done/refs/scoped`) and freed when the last reference drops:
 after `await` of a fresh spawn, for a discarded spawn statement (joined,
